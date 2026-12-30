@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><title>GFX Camera Studio · 0.23.01 使用说明</title>
+<style>
+:root{color-scheme:dark;--t:#f4f3ef;--d:#abb2ba;--o:#ff936c;--b:#2d3239}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:80px}body{margin:0;color:var(--t);background:#141619;font:16px/1.8 "Segoe UI","Microsoft YaHei UI",sans-serif}a{color:inherit;text-decoration:none}
+nav{position:sticky;z-index:3;top:0;background:#121417f5;border-bottom:1px solid var(--b)}
+nav div,main{max-width:1160px;margin:auto;padding:0 clamp(14px,4vw,48px)}
+nav div,header,.bar,.opt,.tabs{display:flex;gap:14px;align-items:center}
+nav div{height:62px;gap:27px;overflow:auto;white-space:nowrap;scrollbar-width:none}
+nav a{font-size:14px;color:#c4c7ce}nav a:hover,nav a:focus,.orange,.cap{color:var(--o)}
+nav b{margin-right:auto;letter-spacing:.03em;font:600 15px "Segoe UI",sans-serif}
+nav b::before{content:"";display:inline-block;background:var(--o);width:12px;height:12px;vertical-align:middle;transform:rotate(30deg);margin:0 13px 3px 2px}
+header{justify-content:space-between;align-items:flex-end;margin:54px 0 30px}
+.cap{letter-spacing:.13em;font-size:12px;font-weight:600;text-transform:uppercase}
+h1,h2,h3{font-weight:600;line-height:1.32;margin:0;letter-spacing:-.02em}h1{font-size:clamp(28px,4vw,49px);margin:9px 0}h2{font-size:clamp(23px,3vw,33px);margin:7px 0 16px}h3{font-size:18px;margin:10px 0 6px}
+p{margin:8px 0;color:#c5c9d0}section{border-top:1px solid var(--b);margin-top:54px;padding-top:40px}section:last-of-type{padding-bottom:50px}
+.viewer{border-radius:14px;overflow:hidden;background:#0a0b0d;border:1px solid #363a42}
+img{display:block;max-width:100%;width:100%;height:auto}.viewer img{aspect-ratio:2.35;object-fit:cover;object-position:50% 32%}
+.bar{background:#1c1e23;padding:14px 17px;justify-content:space-between;flex-wrap:wrap}
+small,figcaption{color:var(--d);font-size:13px}.tabs{gap:5px;flex-wrap:wrap}
+button,.button{display:inline-block;cursor:pointer;background:#2c3037;border-radius:7px;border:1px solid #3b4149;color:var(--t);font:500 14px/1.6 'Segoe UI','Microsoft YaHei UI';padding:8px 17px}
+button[aria-pressed=true],.button{background:#ff865a;color:#19130f;border-color:#ff865a;font-weight:600}button:hover,.button:hover{filter:brightness(1.13)}
+button:focus-visible,a:focus-visible{outline:3px solid #ffeece}strong{font-weight:600}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:23px 0}
+.cell{border:1px solid var(--b);padding:19px;border-radius:12px;background:#1e2126}
+.cell p{font-size:14px}.idx{color:var(--o);font:600 14px Consolas}.row{display:grid;grid-template-columns: 1.1fr 1fr;gap:32px;align-items:center}
+aside{padding:14px 18px;background:#282420;border-left:3px solid var(--o);border-radius:0 7px 7px 0;color:#e7cbba;font-size:14px;margin:17px 0}
+ol,ul{padding-left:1.4em}li{padding:3px 0;margin-bottom:3px;color:#cdd0d6}li::marker{color:var(--o);font-weight:600}
+code,kbd{font:600 14px Consolas,"Microsoft YaHei UI",monospace;white-space:normal;color:#ffd0bd}kbd{display:inline-block;background:#2b3138;border:1px solid #454d56;color:#fff;border-bottom-width:2px;border-radius:5px;padding:1px 7px}
+figure{margin:20px 0 10px}figure img{border:1px solid #383e48;border-radius:10px}figcaption{padding-top:7px}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:15px;margin:16px 0}
+td,th{vertical-align:top;padding:13px;border-bottom:1px solid var(--b);color:#cdd1d7}
+td:first-child{width:25%;color:#f0efea;font-weight:600}th{background:#22262c;color:var(--d);font-size:13px}
+details{border-bottom:1px solid var(--b);padding:14px 0}summary{cursor:pointer;font-weight:600}summary::marker{color:var(--o)}.guide{display:grid;gap:19px;grid-template-columns:1fr 1fr}
+footer{padding:23px 0 48px;color:var(--d);font-size:13px;border-top:1px solid var(--b)}
+#screen{display:none;background:black;position:fixed;inset:0;z-index:8;cursor:none}
+#screen.open{display:flex;align-items:center;justify-content:center}#screen img{width:100%;height:100%;object-fit:contain}
+@media(max-width:730px){.grid,.row,.guide{grid-template-columns:1fr}.row{gap:3px}header{display:block;margin:30px 0 22px}nav div{gap:17px}nav b{font-size:13px}.button{margin-top:14px}
+.viewer img{aspect-ratio:1.4}.bar{padding:10px}button{font-size:13px;padding:7px 11px}td,th{padding:10px 5px;font-size:14px}section{margin-top:34px;padding-top:28px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+@media print{*{color:#111!important;background:white!important}nav,button,.button{display:none}section{margin-top:18px;padding-top:18px}table,figure,.viewer,.cell{break-inside:avoid}details>p{display:block}body{font-size:12px}}
+</style></head><body>
+<nav><div><b>GFX Camera Studio</b><a href="#start">开始</a><a href="#proof">实拍对照</a><a href="#screen-art">肩屏</a><a href="#stamp">日期戳</a><a href="#studio">电脑端</a><a href="#fx">状态速查</a></div></nav>
+<main>
+<header><div><div class="cap">GFX100S &nbsp; / &nbsp; SD 版 &nbsp; 0.23.01</div>
+<h1>红晕、辉光与胶片日期</h1><p>从同一处灯光开始，分别看亮边的颜色和扩散范围。</p></div>
+<a class="button" href="#proof">两张照片开始实测　↓</a></header>
+<div class="viewer">
+<img id="scene" alt="合成夜景的同机位对照，灯弧和倒影" src="@@both@@">
+<div class="bar"><div class="tabs" aria-label="电脑光效对照">
+<button data-key="base" aria-pressed="false">原片</button><button data-key="red" aria-pressed="false">红晕</button>
+<button data-key="bloom" aria-pressed="false">辉光</button><button data-key="both" aria-pressed="true">叠加</button></div>
+<small id="explain" aria-live="polite">灯边带红，外圈更亮。两项都用 HIGH。</small></div></div>
+<p><small>上图使用合成光源，在电脑上调用本版光效核心，未加载 LUT。机身实际取景、回放和直出 JPEG 分别验收。</small></p>
+<section id="start"><div class="cap">01　/　第一次使用</div><h2>先在电脑试色，再选择是否装卡</h2>
+<div class="grid">
+<div class="cell"><span class="idx">01</span><h3>打开管理软件</h3><p>双击工程根目录的 <strong>GFX Camera Studio.exe</strong>。首屏内置夜景，直接选择红晕、辉光和日期戳。也可把自己的 JPEG 或 RAF 拖进暗房。</p></div>
+<div class="cell"><span class="idx">02</span><h3>升级 SD 版</h3><p>槽 1 的 <strong>GFX-DEMO</strong> 放入读卡器。打开「版本与备份」，选择 E 盘根目录，点「只读预检」。确认是 0.22.01 后，再决定是否按「备份并升级」。</p></div>
+<div class="cell"><span class="idx">03</span><h3>加载到机身</h3><p>写入完成后安全弹出，关机插入槽 1。按住后拨轮中心与 <kbd>AF-ON</kbd> 开机。进入静态拍摄 <strong>I.Q.</strong>，第 4 页有 WALLPAPER，第 5 页有光效和仪表选项。</p></div>
+</div>
+<aside>本版沿用 GFX100S 原厂 2.13 对应的 SD 加载方式。首测保留 RAF 备份。若出现异常停滞、黑屏或写卡异常，先保留现场，停止重复测试。写卡灯亮时请勿取卡。</aside>
+<details><summary>升级、资源同步和回退的区别</summary>
+<p>首次升级会备份 0.22.01、原壁纸、LUT 和全部 GFXLOG，再写入发布包。照片留在原目录。备份位于工程的 <code>gfx-pro/history/sd-E-0.23.01-…</code> 和卡上的 <code>GFXBACK</code>。两处请一起保留。</p>
+<p>升级后「同步到卡」仅更新选定资源。若要回退，先「备份卡上资源」。个性化资源有变化时，先「恢复卡上的发行资源」，再选原始升级记录并点「回退 0.22.01」。出现冲突请保留卡和备份。手工覆盖启动文件会使原交易无法自动恢复。</p>
+<p>SD 包完全独立于原厂升级功能。普通开机回到原厂流程。每次重新加载，壁纸与机内光效均需重新选择。使用说明可以脱离网络打开，版本工具需保留完整工程。</p></details>
+</section>
+<section id="proof"><div class="cap">02　/　机内实测</div><h2>先确认光效能进入保存的照片</h2>
+<p>用固定机位拍暗背景下的白色点光源，灯边留出暗部。也可用下方测试图，固定屏幕亮度，确保亮点接近白色且暗部有层次。保持灯芯清晰，避免自动白平衡、屏幕调光和抖动造成误差。</p>
+<p><button id="openChart">显示 12 点测试图　↗</button>　<small>单击或按 Esc 返回。桌面软件的「照片管理」也有全屏入口。</small></p>
+<ol><li>静态单张，4∶3、L、FINE + RAW。固定曝光、焦点和白平衡。首轮选 STD，关闭 CUSTOM 和 HDF，清晰度设为 <strong>−1</strong>，两张保持一致。拔除联机线，确认照片写入 SD 卡。</li>
+<li><b>第一张做基准。</b>将 DATE IMPRINT、HALATION、BLOOM 全部设为 OFF 后拍摄。</li>
+<li><b>第二张看效果。</b>在 I.Q. 第 5 页按 MENU/OK 确认 <code>DATE IMPRINT → ORANGE DOT</code>、<code>HALATION → HIGH</code>、<code>BLOOM → HIGH</code>。返回取景，等设置和读卡完成，原位再拍。拍摄后的处理需要时间，等写入完成。</li>
+<li>查看 <code>FX STATUS</code> 的结果和 <code>H3 B3 D1 LAST01</code>。LAST 是上次处理尝试的序号末两位。随后查看实际保存的 JPEG，找右下角日期、灯边暖红和外侧亮雾。若只看到日期，保留原文件与这次 BB 日志，先确认光源是否够亮。</li></ol>
+<p>要分开判断两种光效，再拍两张，分别只开 HALATION 和只开 BLOOM。最后可加上 CUSTOM 的 CineStill 800T。喜欢低调光晕，可从 <code>HALATION STD</code>、<code>BLOOM LOW</code> 起步。色表和空间光效各自独立。</p>
+<figure><img id="arm-proof" src="@@arm@@" alt="同一处灯光的关闭、红晕、辉光、叠加对照和印入的日期"><figcaption>图中 12 个灯点经过 0.23.01 打包程序的菜单与拍后处理，电脑编码为 JPEG 再回读。橘色日期后的紫色长方形来自测试图下方的色块。真机还需核对颜色顺序、打印位置和处理时间。</figcaption></figure>
+<aside>光效在拍摄后的清晰度处理阶段运行，不提供同效果的实时取景预览。首张测试前的 SET 表示当前设置。全关、清晰度为 0 或跳过该处理阶段时，LAST 可能仍是前一次的结果。</aside>
+</section>
+<section id="screen-art"><div class="cap">03　/　304 × 230</div><h2>六张壁纸与两套自定义仪表</h2>
+<div class="row"><div><p>先在第 4 页选 <code>WALLPAPER → CUSTOM IMAGE</code>。反色选 <code>INVERT IMAGE</code>，随时选 OFF 恢复原厂显示。</p>
+<p>到第 5 页用 <code>WALL LIBRARY</code> 选择 01 至 06。01 是新图，阈值 134、居中铺满、抖动关闭。02 保留原来的壁纸。03 山影、04 月球轨道、05 光圈、06 海面。</p></div><div class="album">@@album@@</div></div>
+<table><tbody>
+<tr><td>WALL MOTION</td><td>静帧、每秒 0.5 / 1 / 2 帧、飘雪、环绕。选 04 或 06 搭配 PLAY。动态素材采用 152 × 115 四帧循环，放大两倍。静图也能叠加飘雪或环绕。原厂状态、读卡中和关机时不持续播放。</td></tr>
+<tr><td>DASHBOARD</td><td>纯壁纸、极简参数栏、经典拨盘、自定义 A 或 B。可选拍摄模式、ISO 档、对焦、胶片编号、强度、去雾、电量、运行时长共八项。自动 ISO 显示 AUTO，未知值显示短横线。</td></tr>
+<tr><td>自己调整构图</td><td>管理器「肩屏设计」中先选一个位置，导入一张图片、GIF / 动图或四张同尺寸图片。选择「居中铺满」，拖动画面或调节横向、纵向和缩放。灰色滑块表示该方向已经全部入画，放大后可移动。</td></tr>
+<tr><td>保存并同步</td><td>「存入草稿」保存在电脑。再到「版本与备份」选择「肩屏与配置草稿」，确认目标卡后点「同步到卡」。再次加载 SD 版生效。动画速度、叠加风格和正反色在机身选。</td></tr>
+</tbody></table>
+<details><summary>查看肩屏编辑器</summary><figure><img src="@@wall@@" alt="肩屏设计页"><figcaption>电脑版预览使用示例参数，机身显示由实际读数决定。关机只尝试保留静态画面，需在真机核对。</figcaption></figure></details>
+</section>
+<section id="stamp"><div class="cap">04　/　DATE IMPRINT</div><h2>四款日期戳，印在照片像素上</h2>
+<p>机身默认使用相机时钟。需要特定日期时，在「肩屏设计 → 日期」选「手动指定」，与仪表配置一同存入草稿并同步。之后选择日期戳就会使用该日期，直到重新同步「相机日期」。支持 2000 至 2099 年。</p>
+<figure><img src="@@dates@@" alt="橘色点阵、琥珀数码、白色印相和竖排朱红四款日期戳"><figcaption>四款机内选项按顺序为 ORANGE DOT、AMBER LED、WHITE PRINT、VERTICAL RED。机内目标不透明度为 85%。</figcaption></figure>
+<p>电脑端「影像暗房」可直接在 JPEG 副本上渲染，用 EXIF 拍摄日期或手动日期，支持调节不透明度。没有有效拍摄日期时会提示选择日期。修改印字不改原片拍摄时间。</p>
+</section>
+<section id="studio"><div class="cap">05　/　Windows</div><h2>从收片到复盘</h2>
+<figure><img src="@@lab@@" alt="GFX Camera Studio 暗房与光效对比"></figure>
+<table><tbody>
+<tr><td>影像暗房</td><td>按住画面看原图，拖动分界，滚轮缩放。选择 50% 至 150% 胶片强度、去雾、红晕和辉光。保存方案时连同色表一起留存。批量导出会新建目录和导出记录。</td></tr>
+<tr><td>胶片库</td><td>包含 39 款个人预设及 10 个其他色表位置。支持搜索、收藏、导入 CUBE 和 XMP、替换草稿和恢复。XMP 按支持的全局颜色近似。替换某位置的内容后，机身仍显示该位置原有的菜单名。</td></tr>
+<tr><td>照片管理</td><td>读文件夹、DCIM 或相机卡。选基准片，点「设为基准」，选另一张再点「对比」。报告包含 ΔE76、亮度直方图和灯边变化。整体位置或曝光不匹配时保留警告。亮度增加也可能来自红晕，判定辉光请单独拍一组。</td></tr>
+<tr><td>USB 联机</td><td>读片用 USB 读卡器模式，可接收 Windows 可见槽位的照片、RAW 和视频。联机取景可查看 X Webcam、固定参照帧、保存画面。联机时机身菜单可能锁定，测试自定义效果建议断线拍摄。联机页不远控自定义菜单。</td></tr>
+<tr><td>拍摄日志</td><td>选槽 1 的 GFXLOG 或备份，按启动会话查看 BB、GP、肩屏和渲染事件。可以导出 HTML 报告，手动保存机主观察。槽 2 的照片和槽 1 的日志可分开读取。</td></tr>
+<tr><td>资料库</td><td>「版本与备份 → 打开资料库」可查看草稿、方案、源图和快照。恢复快照只改变本机草稿。相机端只有在你同步后才更新。</td></tr>
+</tbody></table>
+<p><small>电脑端按 sRGB 输出 JPEG，保留可读取的主要拍摄参数。EXIF 缩略图、GPS、厂商私有字段等不随副本完整复制。RAF 通过电脑解码，机内白平衡、成像曲线和位深可能让效果有差异。</small></p>
+</section>
+<section id="fx"><div class="cap">06　/　FX STATUS</div><h2>现场状态速查</h2>
+<table><thead><tr><th>显示</th><th>如何判断</th></tr></thead><tbody>
+<tr><td>FX WAIT / WORKING</td><td>等待拍摄或正在处理。若一直 WAIT，确认单张静态、清晰度 −1 和至少一个光效或日期选项已开启。</td></tr>
+<tr><td>FX RENDERED</td><td>渲染过程报告有像素变化。核对实际 JPEG。若灯边偏蓝，用纯红晕和基准片对照，保留原片及日志。</td></tr>
+<tr><td>FX NO LIGHT / NO CHANGE</td><td>未找到合适亮点，或找到了亮点但没有可修改的暗边。避免全白、全黑、大面积白墙或纯天空。</td></tr>
+<tr><td>FX DATE ONLY / DATE SKIP</td><td>仅完成日期，或光效完成但日期未画出。后者检查日期来源、画幅及配置。</td></tr>
+<tr><td>FX NO DATE</td><td>日期无效或配置尚未就绪。查看手动日期和机内时间。</td></tr>
+<tr><td>FX UNSUPPORTED / CHECK ORDER</td><td>画幅、处理状态或像素排列未通过检查。暂时保留原始文件，记录使用的尺寸和格式。</td></tr>
+<tr><td>FX PARTIAL / STOPPED / BUSY / NO WINDOW / STOCK ERROR</td><td>本次处理被中断、处理资源不可用或遇到原厂错误。PARTIAL 可能留下局部效果。保留原 RAF、JPEG 和 BB，避免连续重试。</td></tr>
+<tr><td>WALLxx READY</td><td>壁纸已载入。MISSING、SIZE、FORMAT 和 IO ERR 分别对应缺图、长度、格式和读取异常。先检查卡根目录，再看肩屏实物。</td></tr>
+</tbody></table>
+</section>
+<footer>GFX Camera Studio　·　GFX PRO 0.23.01　·　个人测试版　　电脑样图、程序检查和机身实拍分开记录。</footer>
+</main>
+<div id="screen" role="dialog" aria-label="12 点光源测试图，按 Esc 或单击返回"><img alt="光效测试图" src="@@target@@"></div>
+<script>
+const demo={base:["@@base@@","无色表，光效关闭。"],red:["@@red@@","只开红晕。留意白色弧线外的暖色边。"],bloom:["@@bloom@@","只开辉光。留意灯边更宽的亮雾。"],both:[document.getElementById("scene").src,"灯边带红，外圈更亮。两项都用 HIGH。"]};
+const tabs=document.querySelectorAll("[data-key]");
+tabs.forEach(b=>b.onclick=()=>{const d=demo[b.dataset.key];document.getElementById("scene").src=d[0];document.getElementById("explain").textContent=d[1];tabs.forEach(x=>x.setAttribute("aria-pressed",String(x===b)));});
+const chart=document.getElementById("screen");
+const dismiss=()=>{chart.classList.remove("open");if(document.fullscreenElement===chart)document.exitFullscreen();};
+document.getElementById("openChart").onclick=()=>{chart.classList.add("open");if(chart.requestFullscreen)chart.requestFullscreen().catch(()=>{});};
+chart.onclick=dismiss;
+document.addEventListener("fullscreenchange",()=>{if(!document.fullscreenElement)chart.classList.remove("open");});
+document.addEventListener("keydown",e=>{if(e.key==="Escape")dismiss();});
+</script></body></html>

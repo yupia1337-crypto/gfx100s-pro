@@ -1,0 +1,5 @@
+version,origin,sequence,dropped,tick10,folder,number,kind,route,lut,lut_source,film,touch,hdf,filename,write_lost
+0.08.00,SIM,1,0,150,100,41,JPG,A,6,SD,0,2,0,DSCF0041.JPG,0
+0.08.00,SIM,2,0,200,100,42,RAF,RAF_A_JPG_B,0,OFF,34,0,1,DSCF0042.RAF,0
+0.08.00,SIM,3,0,250,100,43,JPG,AB,6,RAM,0,1,2,DSCF0043.JPG,0
+0.08.00,SIM,5,1,350,100,45,JPG,B,,,,,,,0

@@ -1,0 +1,8 @@
+numpy==2.5.4
+Pillow==12.3.0
+scipy==1.18.1
+tifffile==2026.12.12
+imagecodecs==2026.11.11
+rawpy==0.28.0
+PySide6-Essentials==6.12.1
+defusedxml==0.7.1

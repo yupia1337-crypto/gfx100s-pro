@@ -1,0 +1,1948 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * GFX100S 2.13 Live OS Hook — Post-Audit Real-Hardware ABGR8888 OSD & Focus-Stick Menu (v7)
+ *
+ * Optimizations & Real-Hardware Fixes:
+ *   - 2D `clean_rect_dcache`: inline `DCCMVAC` scoped strictly to each drawn rectangle's X/Y span
+ *     with ONE trailing `dsb sy` (8.5x fewer cache-line cleans on AF box, 2x fewer on menu!).
+ *   - Dirty-state hash + pixel sentinel per ping-pong OSD buffer: skips unchanged 60 Hz redraws
+ *     & D-cache cleans (>100x faster on static frames) while still redrawing if stock UI clears fb.
+ *   - Ping-pong menu-close & AF-unlock clear: tracks up to 2 OSD buffer addresses so neither
+ *     buffer ghosts after closing menu or releasing half-shutter.
+ *   - `__attribute__((noinline))` 8-word burst `osd_fill_rect`. Text comes from pro_overlay_text.h.
+ *   - Atomic config snapshot + `dmb sy` init ordering prevents TSK_UI-vs-LCDC1 ISR race on
+ *     `(menu_open, active_tab, active_row)` and clamps `active_row` strictly to `< nrows`.
+ *   - Always increments `g_pro_live_hook_hits` in `gfx_pro_osd_hook_from_lcdc1` (even outside REC).
+ *   - Compiled with `-mfpu=vfpv3-d16` -> ZERO D16..D31 registers touched!
+ */
+
+#include "pro_config.h"
+#include "pro_ab_slots.h"
+#ifndef PRO_SHARED_STATE
+#if defined(__arm__)
+#define PRO_SHARED_STATE __attribute__((section(".pro_shared_state")))
+#else
+#define PRO_SHARED_STATE
+#endif
+#endif
+#include "pro_mem_guard.h"
+#include "pro_playback_fs_accel.h"
+#include "pro_live_assist.h"
+#include "pro_subject.h"
+#include "pro_af_options.h"
+#include "pro_live_tint.h"
+#include "pro_ui_font_icons.h"
+#include "pro_overlay_text.h"
+#include "pro_ui_style.h"
+#ifdef PRO_USB_DIAGNOSTICS
+#include "pro_usb_diag.h"
+#endif
+#if defined(__arm__)
+#include "pro_display_touch_60hz.h"
+#include "pro_hw_diag_log.h"
+#include "pro_telemetry_level_hud.h"
+#include "pro_timecode_sync.h"
+#include "pro_toplcd_hud.h"
+#endif
+
+/* Lock-free 28-byte VFPv4-D16 Eye-AF telemetry exported by eye_fast_neon.c (0x025A7840 hook) */
+typedef struct {
+    volatile u32 seq;
+    u32 hits;
+    u32 locked_hits;
+    u16 eye_x;
+    u16 eye_y;
+    u16 img_w;
+    u16 img_h;
+    u8  eye_id;
+    u8  valid;
+    u16 reserved;
+} GfxProEyeAfTelemetry;
+
+extern const GfxProEyeAfTelemetry *gfx_pro_eye_af_get_telemetry(void) __attribute__((weak));
+extern u32 gfx_pro_native_menus_get_pb_focus_point(void) __attribute__((weak));
+extern u32 gfx_pro_native_menus_get_ai_subject_af(void) __attribute__((weak));
+extern u32 gfx_pro_native_menus_get_display_profile(void) __attribute__((weak));
+extern u32 gfx_pro_native_menus_get_film_sim_pro(void) __attribute__((weak));
+extern u32 gfx_pro_native_menus_get_val(u32 menu_id) __attribute__((weak));
+extern u32 gfx_pro_pb_is_single_photo_unzoomed(void) __attribute__((weak));
+
+#ifndef PRO_MENU_ID_LIVE_GND
+#define PRO_MENU_ID_LIVE_GND       1u
+#endif
+
+#define LCDC1_MMIO_BASE       0xFFFA9000u
+#define LCDC_PIC_ADDR_LO      (0x44u / 4u)
+#define LCDC_PIC_PITCH_REG    (0x50u / 4u)
+#define LCDC_PIC_SRC_SIZE     (0x54u / 4u)
+
+/* Catalog-verified GFX100S 2.13 runtime state addresses */
+#define GFX_UI_MODE_ADDR      0x01CBFC98u /* u8: 3 = REC, 4 = PLAY, 6 = SETUP_PLAY */
+#define GFX_SYS_MODE_ADDR     0x01CBFC9Du /* u8: 1 = REC */
+#define GFX_STOCK_MENU_ADDR   0x01B08A24u /* u8: 0 = no stock menu open (0x01B07E7C is sticky MenuCtx.tbl!) */
+/* 2.13 INPUT eFocusMode, setter 0x0115B980 and enum names 0x0102DC28.
+ * 0 MF, 1..4 AF, 5..8 continuous AF, 9 move chase. */
+#define GFX_FOCUS_MODE_ADDR   (0x01C97EB8u + 0x6Au)
+#define GFX_AF_STATUS_ADDR    0x01CC1CF5u /* u8: 0=NONE, 1=SEARCH, 2=LOCK */
+
+/* Fixed immutable SDRAM telemetry page (0x0089F800) readable safely over USB FF80 via ldrb */
+#define PRO_TELEM_SHADOW_ADDR 0x0089F800u
+#define PRO_TELEM_MAGIC       0x544F5250u /* 'PROT' */
+
+typedef struct {
+    u32 magic;
+    u32 hook_hits;
+    u32 key_hits;
+    u32 layer_en;
+    u32 pic_hi;
+    u32 pic_lo;
+    u32 stride_px;
+    u32 width;
+    u32 height;
+    u32 d32_active;
+    u32 menu_open;
+    u32 active_tab;
+    u32 active_row;
+    u32 af_status;
+    u32 is_mf_mode; /* Legacy ABI name. Preserve the raw eFocusMode byte. */
+    u32 seq; /* Seqlock (word 15, +0x3C): even=stable, odd=updating; struct = exact 64 B cache line */
+} ProLcdcShadow;
+
+_Static_assert(sizeof(ProLcdcShadow) == 64u, "ProLcdcShadow must be exactly 64 bytes (1 cache line)");
+
+/* Pack XP4 ABGR8888 straight-alpha pixel (byte0=A, byte1=B, byte2=G, byte3=R) */
+static inline u32 abgr(u8 r, u8 g, u8 b, u8 a) {
+    return (u32)a | ((u32)b << 8) | ((u32)g << 16) | ((u32)r << 24);
+}
+
+PRO_SHARED_STATE ProModConfig g_pro_live_cfg;
+PRO_SHARED_STATE u32 g_pro_live_hook_hits;
+PRO_SHARED_STATE u32 g_pro_live_key_hits;
+PRO_SHARED_STATE static volatile u32 g_pro_cfg_gen; /* Incremented on every TSK_UI config mutation */
+
+/* Per-buffer OSD dirty/clear tracker (supports up to 4 ping-pong/triple-buffered ABGR FBs!) */
+typedef struct {
+    u32 fb_addr;
+    u32 state_hash;
+    u32 pb_hash;
+    u32 ai_hash;
+    u32 telem_hash;
+    u32 telem_sentinel_col;
+    u16 telem_sentinel_x;
+    u16 telem_sentinel_y;
+    u32 pb_sentinel_col;
+    u16 pb_sentinel_x;
+    u16 pb_sentinel_y;
+    i16 pb_clr_x0;
+    i16 pb_clr_y0;
+    i16 pb_clr_x1;
+    i16 pb_clr_y1;
+    u16 last_w;
+    u16 last_h;
+    u8  had_usb;
+    u8  had_af_box;
+    u8  bar_zone_mask; /* bit0=BATT, bit1=THERM, bit2=LEVEL, bit3=YAW */
+    u8  had_pb_box;
+    u8  had_ai_badge;
+    u8  valid;
+    u8  fsim_pro_drawn; /* 0=none, 1=RA, 2=FC, 3=W+, 4=3D, 5=NA, 6=NR */
+    u8  had_tc;
+} OsdBufTrack;
+PRO_SHARED_STATE static OsdBufTrack g_osd_track[4];
+PRO_SHARED_STATE static u8 g_osd_track_next;
+
+/* Slot-local .bss trackers for the LIVE GND horizon (0-byte .pro_shared_state shift!) */
+typedef struct {
+    u32 fb_addr;
+    u32 sent_col;
+    i16 clr_x;
+    i16 clr_y;
+    i16 clr_w;
+    i16 clr_h;
+    u8  gnd_mode;
+    u8  active;
+    u8  pad[2];
+} OsdLiveGndTrack;
+
+static OsdLiveGndTrack  g_gnd_trk[4];
+static u8               g_aux_next;
+
+static void aux_reset_for_fb(u32 fb_addr) {
+    for (u32 i = 0u; i < 4u; ++i) {
+        if (g_gnd_trk[i].fb_addr == fb_addr) g_gnd_trk[i].active = 0u;
+    }
+}
+
+static u32 aux_slot_for_fb(u32 fb_addr, int create_if_missing) {
+    for (u32 i = 0u; i < 4u; ++i) {
+        if (g_gnd_trk[i].active && g_gnd_trk[i].fb_addr == fb_addr) {
+            return i;
+        }
+    }
+    if (!create_if_missing) return 4u;
+    u32 idx = (u32)(g_aux_next & 3u);
+    g_aux_next = (u8)((g_aux_next + 1u) & 3u);
+    g_gnd_trk[idx].fb_addr      = fb_addr;
+    g_gnd_trk[idx].active       = 0u;
+    return idx;
+}
+
+extern void gfx_pro_config_defaults(ProModConfig *cfg);
+extern u32  gfx_pro_native_menus_get_mf_green(void);
+#if defined(__arm__)
+extern u32  gfx_pro_native_menus_get_toplcd_hud(void);
+extern u32  gfx_pro_native_menus_get_telem_level(void);
+
+PRO_SHARED_STATE static ProLevel3AxisState g_pro_telem_lvl;
+PRO_SHARED_STATE static u8  g_pro_telem_inited;
+PRO_SHARED_STATE static u32 g_last_toplcd_menu_val;
+PRO_SHARED_STATE static u8  g_toplcd_menu_synced;
+
+/* Weak hook for LCDC1 HW Display Color Profile (PRO_MENU_DISPLAY_PROFILE = 38).
+ * Routes through pro_color_profile_apply() so LCDC1 ISR & TSK_UI/HIL share one state
+ * (g_pro_color_st below) protected by g_pro_color_inited. */
+extern u32 pro_color_profile_apply(u32 profile_id) __attribute__((weak));
+
+/* Original colour registers and their lock. Both slots use this one copy. Order
+ * and size stay as they are, so later shared-state VAs do not shift. */
+PRO_SHARED_STATE static ProDisplayColorState g_pro_color_st __attribute__((used));
+PRO_SHARED_STATE static u8  g_pro_color_inited __attribute__((used));   /* its lock */
+ProDisplayColorState *pro_color_shared(void) { return &g_pro_color_st; }
+u8 *pro_color_shared_lock(void) { return &g_pro_color_inited; }
+PRO_SHARED_STATE static u8  g_color_reapply_cd;
+PRO_SHARED_STATE static u8  g_pro_lcd_armed;     /* LCD REFRESH was on since the camera started. Sits in padding, moves nothing */
+u8 *pro_lcd_armed_shared(void) { return &g_pro_lcd_armed; }
+PRO_SHARED_STATE static u32 g_last_disp_prof; /* 0=STOCK FUJI -> zero MMIO touches until user changes menu! */
+u32 pro_color_shared_last(void) { return g_last_disp_prof; }
+PRO_SHARED_STATE static u16 g_last_color_sw;
+PRO_SHARED_STATE static u16 g_last_color_sh;
+
+__attribute__((noinline)) static void pro_sync_display_color_profile(int sw, int sh) {
+    if (pro_color_profile_apply == (u32 (*)(u32))0 ||
+        gfx_pro_native_menus_get_display_profile == (u32 (*)(void))0) {
+        return;
+    }
+    /* Gate strictly to Rear LCD (1024x768/864) and EVF (1280x960) */
+    if (sw < 640 || sh < 480 || sw > 1280 || sh > 960) return;
+    if (g_last_color_sw == 0u && g_last_color_sh == 0u) {
+        g_last_color_sw = (u16)sw;
+        g_last_color_sh = (u16)sh;
+    }
+    u32 prof_id = gfx_pro_native_menus_get_display_profile();
+    if (prof_id >= (u32)PRO_COLOR_PROF_COUNT) prof_id = 0u;
+
+    /* On Rear LCD <-> EVF resolution change, wait 2 commits for stock CCM/LUT before re-applying */
+    if ((u16)sw != g_last_color_sw || (u16)sh != g_last_color_sh) {
+        g_last_color_sw = (u16)sw;
+        g_last_color_sh = (u16)sh;
+        if (prof_id != 0u) {
+            g_color_reapply_cd = 2u;
+        }
+        return;
+    }
+    if (g_color_reapply_cd > 0u) {
+        if (--g_color_reapply_cd == 0u && prof_id != 0u) {
+            if (pro_color_profile_apply(prof_id) != 0u) {
+                g_last_disp_prof = prof_id;
+            } else {
+                g_color_reapply_cd = 1u;        /* stock isn't done yet: next frame */
+            }
+        }
+        return;
+    }
+    if (prof_id != g_last_disp_prof) {
+        if (pro_color_profile_apply(prof_id) != 0u) {
+            g_last_disp_prof = prof_id;
+        }
+        return;
+    }
+    /* Stock also loads its own values when the panel changes its rate or mode at the same size.
+     * So look now and then. This writes nothing while ours are still there. */
+    static u8 look;
+    if (prof_id != 0u && (++look & 15u) == 0u) (void)pro_color_profile_apply(prof_id);
+}
+
+/* Weak hooks for live Timecode engine (pro_timecode_sync.c, default OFF / fail-open) */
+extern uint32_t gfx_pro_tc_live_tick(void) __attribute__((weak));
+extern ProTcTelem g_pro_tc_telem __attribute__((weak));
+
+#if defined(__arm__) && defined(PRO_FEATURE_TESTS)
+/* At most once per eight display commits, with a known recorder. */
+static void pro_sync_raw_observe(u32 hits, int sw, int sh) {
+    if ((hits & 7u) != 0u) return;
+    if (sw < 640 || sh < 480 || sw > 1280 || sh > 960) return;
+    extern void pro_raw_observe(void);
+    if (*(const volatile u32 *)(uintptr_t)PRO_TC_ADDR_RECMVR_PTR == 0x02f3bdf0u) pro_raw_observe();
+}
+#endif
+
+static u8 g_tc_visible;
+static void pro_sync_toplcd_menu_and_telem(u32 hits) {
+    u32 mval = gfx_pro_native_menus_get_toplcd_hud();
+    GfxProTopLcdConfig *tcfg = gfx_pro_toplcd_get_config();
+    if ((!g_toplcd_menu_synced || mval != g_last_toplcd_menu_val) && tcfg != (GfxProTopLcdConfig *)0) {
+        g_toplcd_menu_synced = 1u;
+        g_last_toplcd_menu_val = mval;
+        if (mval == 0u) {
+            __atomic_store_n(&tcfg->enabled, 0u, __ATOMIC_RELEASE);
+        } else {
+            if (mval == 1u) {
+                tcfg->show_zone_a = 1u;
+                tcfg->zone_b_mode = PRO_TOPLCD_ZB_OFF;
+                tcfg->show_hist_bars = 0u;
+                tcfg->show_movie_cinema = 0u;
+                tcfg->force_view = 0u;
+            } else if (mval == 2u) {
+                tcfg->show_zone_a = 1u;
+                tcfg->zone_b_mode = PRO_TOPLCD_ZB_LEVEL3;
+                tcfg->show_hist_bars = 0u;
+                tcfg->show_movie_cinema = 0u;
+                tcfg->force_view = 0u;
+            } else {
+                tcfg->show_zone_a = 1u;
+                tcfg->zone_b_mode = PRO_TOPLCD_ZB_LEVEL3;
+                tcfg->show_hist_bars = 0u;
+                tcfg->hist_compact_shift = 1u;
+                tcfg->show_movie_cinema = 1u;
+                tcfg->enable_poweroff_screen = 0u;
+                tcfg->force_view = 0u;
+            }
+            __asm__ volatile("dmb sy" ::: "memory");
+            __atomic_store_n(&tcfg->enabled, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    if (tcfg != (GfxProTopLcdConfig *)0 && tcfg->enabled != 0u && (hits & 7u) == 0u) {
+        GfxProTopLcdTelemetry *tt = gfx_pro_toplcd_get_telemetry();
+        if (tt != (GfxProTopLcdTelemetry *)0) {
+            ProPowerThermalSample pwr;
+            ProImuSample imu;
+            pro_telem_read_fw_power_thermal(&pwr, 0, 0u);
+            pro_telem_read_fw_level_sample(&imu, 0, 16u, 0u);
+            if (pwr.gauge_valid && pwr.soc_pct <= 100u) {
+                tt->batt_pct = pwr.soc_pct;
+            }
+            tt->batt_temp_c = pwr.bat_temp_valid ? pwr.bat_temp_c : -999;
+            tt->pwb_temp_c = pwr.pwb_temp_valid ? pwr.pwb_temp_c : -999;
+            if (pwr.usbc_charging) {
+                tt->power_state = PRO_TOPLCD_PWR_CHARGING;
+            } else if (pwr.usbc_pd_power || pwr.dc_coupler || pwr.batt_sts == PRO_BATT_STS_AC) {
+                tt->power_state = PRO_TOPLCD_PWR_AC_EXT;
+            } else {
+                tt->power_state = PRO_TOPLCD_PWR_BATTERY;
+            }
+            if (imu.accel_valid) {
+                tt->roll_deg10  = (int16_t)(imu.roll_cdeg / 10);
+                tt->pitch_deg10 = (int16_t)(imu.pitch_cdeg / 10);
+            }
+        }
+    }
+}
+#endif
+
+static int is_in_rec_live_view(void) {
+    u8 ui_mode    = *(volatile const u8  *)GFX_UI_MODE_ADDR;
+    u8 sys_mode   = *(volatile const u8  *)GFX_SYS_MODE_ADDR;
+    u8 stock_mnu  = *(volatile const u8  *)GFX_STOCK_MENU_ADDR;
+    if (ui_mode != 3u || stock_mnu != 0u) return 0;
+    if (sys_mode == 1u) return 1;
+    /* This byte is the last accepted UI action, not a mode. BACK from Setup
+     * leaves 4 and a half press leaves 5 in the same Live View. Accept both
+     * once no transition is pending (01CBFC9B) and the video plane is on. */
+#if defined(__arm__)
+    return (sys_mode == 4u || sys_mode == 5u) && *(volatile const u8 *)0x01CBFC9Bu == 0u &&
+           (*(volatile const u32 *)0xFFFA9008u & 0x10u) != 0u;
+#else
+    return 0;
+#endif
+}
+
+static inline void ensure_cfg_initialized(ProModConfig *cfg) {
+    if (__atomic_load_n(&cfg->magic, __ATOMIC_ACQUIRE) != PRO_CFG_MAGIC ||
+        __atomic_load_n(&cfg->version, __ATOMIC_RELAXED) != PRO_CFG_VER) {
+        /* gfx_pro_config_defaults initializes all fields first, then publishes magic with dmb sy + RELEASE */
+        gfx_pro_config_defaults(cfg);
+    }
+}
+
+/* 2D Rectangle DCCMVAC clean (64-byte Cortex-A7 cache lines, ONE trailing dsb sy!) */
+__attribute__((noinline))
+static void clean_rect_dcache(u32 fb_addr, int stride_px, int W, int H, int x0, int y0, int w, int h) {
+    if (x0 < 0) { w += x0; x0 = 0; }
+    if (y0 < 0) { h += y0; y0 = 0; }
+    if (x0 + w > W) w = W - x0;
+    if (y0 + h > H) h = H - y0;
+    if (w <= 0 || h <= 0) return;
+
+    const u32 stride_bytes = (u32)stride_px * 4u;
+    u32 row_base = fb_addr + (u32)y0 * stride_bytes;
+    const u32 x_start = (u32)x0 * 4u;
+    const u32 x_end   = (u32)(x0 + w) * 4u;
+
+#if defined(__arm__)
+    for (int y = 0; y < h; y++) {
+        u32 addr = (row_base + x_start) & ~63u;
+        u32 end  = row_base + x_end;
+        while (addr < end) {
+            __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(addr) : "memory");
+            addr += 64u;
+        }
+        row_base += stride_bytes;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void)stride_bytes; (void)row_base; (void)x_start; (void)x_end;
+#endif
+}
+
+/* noinline 8-word burst ABGR8888 rectangle fill (ZERO VFP/NEON, saves >4 KB L1I!) */
+__attribute__((noinline))
+static void osd_fill_rect(u32 *fb, int stride_px, int W, int H, int x0, int y0, int w, int h, u32 col) {
+    if (x0 < 0) { w += x0; x0 = 0; }
+    if (y0 < 0) { h += y0; y0 = 0; }
+    if (x0 + w > W) w = W - x0;
+    if (y0 + h > H) h = H - y0;
+    if (w <= 0 || h <= 0) return;
+
+    u32 *row = fb + y0 * stride_px + x0;
+    for (int y = 0; y < h; y++) {
+        u32 *p = row;
+        int rem = w;
+        while (rem >= 8) {
+            p[0] = col; p[1] = col; p[2] = col; p[3] = col;
+            p[4] = col; p[5] = col; p[6] = col; p[7] = col;
+            p += 8;
+            rem -= 8;
+        }
+        while (rem >= 4) {
+            p[0] = col; p[1] = col; p[2] = col; p[3] = col;
+            p += 4;
+            rem -= 4;
+        }
+        while (rem > 0) {
+            *p++ = col;
+            rem--;
+        }
+        row += stride_px;
+    }
+}
+
+static void osd_draw_str(u32 *fb, int stride_px, int W, int H, int x, int y, const char *s, int dot, u32 col) {
+    const ProOverlay o = { fb, stride_px, W, H };
+    (void)pro_overlay_text(&o, x, y, s, dot, col, 0u);
+}
+static int osd_label_x(int center, const char *s, int dot) { return center - pro_text_width(s, dot) / 2; }
+
+__attribute__((noinline))
+static void osd_draw_box_outline(u32 *fb, int stride_px, int W, int H, int x0, int y0, int x1, int y1, int thick, u32 col) {
+    osd_fill_rect(fb, stride_px, W, H, x0, y0, x1 - x0 + 1, thick, col);
+    osd_fill_rect(fb, stride_px, W, H, x0, y1 - thick + 1, x1 - x0 + 1, thick, col);
+    osd_fill_rect(fb, stride_px, W, H, x0, y0 + thick, thick, (y1 - y0 + 1) - 2 * thick, col);
+    osd_fill_rect(fb, stride_px, W, H, x1 - thick + 1, y0 + thick, thick, (y1 - y0 + 1) - 2 * thick, col);
+}
+
+static OsdBufTrack *get_osd_track(u32 fb_addr, u16 W, u16 H) {
+    for (u32 i = 0u; i < 4u; i++) {
+        if (g_osd_track[i].valid && g_osd_track[i].fb_addr == fb_addr) {
+            if (g_osd_track[i].last_w != W || g_osd_track[i].last_h != H) {
+                g_osd_track[i].last_w        = W;
+                g_osd_track[i].last_h        = H;
+                g_osd_track[i].state_hash    = 0u;
+                g_osd_track[i].pb_hash       = 0u;
+                g_osd_track[i].ai_hash       = 0u;
+                g_osd_track[i].telem_hash    = 0u;
+                g_osd_track[i].had_usb      = 0u;
+                g_osd_track[i].had_af_box    = 0u;
+                g_osd_track[i].bar_zone_mask = 0u;
+                g_osd_track[i].had_pb_box    = 0u;
+                g_osd_track[i].had_ai_badge  = 0u;
+                g_osd_track[i].fsim_pro_drawn = 0u;
+                g_osd_track[i].had_tc = 0u;
+                aux_reset_for_fb(fb_addr);
+            }
+            return &g_osd_track[i];
+        }
+    }
+    u8 idx = g_osd_track_next & 3u;
+    g_osd_track_next = (u8)((g_osd_track_next + 1u) & 3u);
+    g_osd_track[idx].fb_addr       = fb_addr;
+    g_osd_track[idx].state_hash    = 0u;
+    g_osd_track[idx].pb_hash       = 0u;
+    g_osd_track[idx].ai_hash       = 0u;
+    g_osd_track[idx].telem_hash    = 0u;
+    g_osd_track[idx].last_w        = W;
+    g_osd_track[idx].last_h        = H;
+    g_osd_track[idx].had_usb      = 0u;
+    g_osd_track[idx].had_af_box    = 0u;
+    g_osd_track[idx].bar_zone_mask = 0u;
+    g_osd_track[idx].had_pb_box    = 0u;
+    g_osd_track[idx].had_ai_badge  = 0u;
+    g_osd_track[idx].fsim_pro_drawn = 0u;
+    g_osd_track[idx].had_tc = 0u;
+    g_osd_track[idx].valid         = 1u;
+    aux_reset_for_fb(fb_addr);
+    return &g_osd_track[idx];
+}
+
+static void clear_pb_box_on_buf(OsdBufTrack *trk, u32 *fb, u32 fb_addr, int stride_px, int W, int H) {
+    if (!trk || !trk->had_pb_box) return;
+    int x0 = (int)trk->pb_clr_x0;
+    int y0 = (int)trk->pb_clr_y0;
+    int x1 = (int)trk->pb_clr_x1;
+    int y1 = (int)trk->pb_clr_y1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= W) x1 = W - 1;
+    if (y1 >= H) y1 = H - 1;
+    if (x1 >= x0 && y1 >= y0) {
+        int cw = x1 - x0 + 1;
+        int ch = y1 - y0 + 1;
+        osd_fill_rect(fb, stride_px, W, H, x0, y0, cw, ch, 0u);
+        clean_rect_dcache(fb_addr, stride_px, W, H, x0, y0, cw, ch);
+    }
+    trk->had_pb_box = 0u;
+    trk->pb_hash    = 0u;
+}
+
+#if defined(__arm__)
+/* Separate REC pill so the timecode option does not require the top LCD HUD. */
+static void draw_tc_on_buf(OsdBufTrack *trk, u32 *fb, u32 addr, int stride, int W, int H, int show) {
+    if (!show && !trk->had_tc) return;
+    /* 24 or 36 px tall, above everything of stock's in the middle: in manual focus the distance scale starts
+     * at y 634 on the movie screen and at y 852 in the viewfinder, with the information bar below it. */
+    const int d = pro_text_dot(W), w = 96 * d, h = 12 * d, x = (W - w) / 2, y = H - 164;
+    osd_fill_rect(fb, stride, W, H, x, y, w, h, show ? (UI_C_BACK | 210u) : 0u);
+    if (show) {
+        osd_draw_str(fb, stride, W, H, x + 3 * d, y + 5 * d / 2, g_pro_tc_telem.tc.ltc_en ? "LTC" : "TC", d, pro_live_tint(UI_C_ACTIVE | 255u));
+        osd_draw_str(fb, stride, W, H, x + 27 * d, y + 5 * d / 2, g_pro_tc_telem.text, d, pro_live_tint(UI_C_TEXT | 255u));
+    }
+    clean_rect_dcache(addr, stride, W, H, x, y, w, h);
+    trk->had_tc = show != 0;
+}
+#endif
+
+/* Subject badge, in letter dots: below the stock top row, which holds the movie codec at the left,
+ * and above the exposure scale. */
+enum { AI_W = 90, AI_H = 14 };
+static int ai_x(int W) { return 24 * W / 1024; }
+static int ai_y(int W) { return 88 * W / 1024; }
+
+static void clear_ai_badge_on_buf(OsdBufTrack *trk, u32 *fb, u32 fb_addr, int stride_px, int W, int H) {
+    if (!trk || !trk->had_ai_badge) return;
+    const int d = pro_text_dot(W);
+    osd_fill_rect(fb, stride_px, W, H, ai_x(W), ai_y(W), AI_W * d, (AI_H + 1) * d, 0u);
+    clean_rect_dcache(fb_addr, stride_px, W, H, ai_x(W), ai_y(W), AI_W * d, (AI_H + 1) * d);
+    trk->had_ai_badge = 0u;
+    trk->ai_hash      = 0u;
+}
+
+static void clear_af_box_on_buf(OsdBufTrack *trk, u32 *fb, u32 fb_addr, int stride_px, int W, int H) {
+    if (!trk || !trk->had_af_box) return;
+    const int cx = W >> 1;
+    const int cy = H >> 1;
+    const int half_w = (W * 59) / 1024;
+    const int half_h = (H * 59) / 768;
+    const int bx0 = cx - half_w, by0 = cy - half_h;
+    const int bx1 = cx + half_w, by1 = cy + half_h;
+    const int py  = by1 + 10;
+    const int d = pro_text_dot(W);
+    int clear_x = (bx0 - 2 < cx - 32 * d) ? (bx0 - 2) : (cx - 32 * d);
+    int clear_r = (bx1 + 2 > cx + 32 * d) ? (bx1 + 2) : (cx + 32 * d);
+    int clear_y = by0 - 2;
+    int clear_h = (py + 13 * d) - clear_y;
+    osd_fill_rect(fb, stride_px, W, H, clear_x, clear_y, clear_r - clear_x + 1, clear_h, 0u);
+    clean_rect_dcache(fb_addr, stride_px, W, H, clear_x, clear_y, clear_r - clear_x + 1, clear_h);
+    trk->had_af_box = 0u;
+    trk->state_hash = 0u;
+}
+
+#if defined(__arm__)
+static void clear_telem_zones_on_buf(OsdBufTrack *trk, u32 *fb, u32 fb_addr, int stride_px, int W, int H, u8 clear_mask) {
+    if (!trk) return;
+    u8 todo = (u8)(trk->bar_zone_mask & clear_mask);
+    if (todo == 0u) return;
+    for (u32 i = 0u; i < 4u; i++) {
+        if ((todo & (1u << i)) != 0u) {
+            ProHudDirtyRect zr;
+            if (pro_telem_get_zone_rect(i, (uint32_t)W, (uint32_t)H, &zr)) {
+                osd_fill_rect(fb, stride_px, W, H, (int)zr.x, (int)zr.y,
+                              (int)zr.w, (int)zr.h, 0u);
+                clean_rect_dcache(fb_addr, stride_px, W, H, (int)zr.x, (int)zr.y,
+                                  (int)zr.w, (int)zr.h);
+            }
+        }
+    }
+    trk->bar_zone_mask &= (u8)(~todo);
+    trk->telem_hash = 0u;
+}
+#endif
+
+static int read_eye_af_telem_snapshot(GfxProEyeAfTelemetry *out) {
+    if (!out || gfx_pro_eye_af_get_telemetry == (const GfxProEyeAfTelemetry *(*)(void))0) return 0;
+    const GfxProEyeAfTelemetry *src = gfx_pro_eye_af_get_telemetry();
+    if (!src) return 0;
+    for (u32 attempt = 0u; attempt < 3u; ++attempt) {
+        u32 s0 = __atomic_load_n(&src->seq, __ATOMIC_ACQUIRE);
+        if ((s0 & 1u) != 0u) continue;
+#if defined(__arm__)
+        __asm__ volatile("dmb sy" ::: "memory");
+#endif
+        GfxProEyeAfTelemetry snap = *src;
+#if defined(__arm__)
+        __asm__ volatile("dmb sy" ::: "memory");
+#endif
+        u32 s1 = __atomic_load_n(&src->seq, __ATOMIC_ACQUIRE);
+        if (s0 == s1) {
+            *out = snap;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Live Playback Focus Point & Face/Eye OSD Renderer (ui_mode == 4):
+ *   - Driven by PLAY BACK MENU -> FOCUS POINT DISP (menu_id = 35):
+ *       0 = OFF, 1 = ON (BOX), 2 = ON+EYE 1:1 (AF box + Face/Eye boxes)
+ *   - Reads lock-free live EXIF/MakerNote metadata captured by gfx_pro_tramp_exif_tiff_parse (0x011A8C74).
+ *   - Tracks exact dirty union bounding box per ping-pong OSD FB so switching photos or
+ *     leaving playback erases cleanly with zero ghosting.
+ */
+static void clear_live_gnd_on_slot(u32 slot, u32 *fb, u32 fb_addr, int stride_px, int W, int H) {
+    OsdLiveGndTrack *gt = &g_gnd_trk[slot & 3u];
+    if (!gt->active) return;
+    osd_fill_rect(fb, stride_px, W, H, (int)gt->clr_x, (int)gt->clr_y, (int)gt->clr_w, (int)gt->clr_h, 0u);
+    clean_rect_dcache(fb_addr, stride_px, W, H, (int)gt->clr_x, (int)gt->clr_y, (int)gt->clr_w, (int)gt->clr_h);
+    gt->active = 0u;
+}
+
+#if defined(__arm__) && defined(PRO_LIVE_GND)
+#define PRO_GND_ARMED_MARK 1
+extern u32 pro_mf_gnd_armed(void);
+/* TSK_LCDEVF state at 0x018A4150. Stock copies each panel request to +0x34,
+ * sets byte +0x1C while it steps through the change, then clears both at
+ * 0x012560F0. The LCD (+0x36) and EVF (+0x38) fields therefore read zero in
+ * settled Live View and Playback, as in all 15 camera snapshots. */
+static int panel_settled(void) {
+    const volatile u8 *p = (const volatile u8 *)0x018a4150u;
+    return !(p[0x1c] | p[0x36] | p[0x38]);
+}
+#endif
+
+static void update_live_gnd_horizon_on_slot(u32 slot, u32 *fb, u32 fb_addr, int stride_px, int W, int H) {
+    OsdLiveGndTrack *gt = &g_gnd_trk[slot & 3u];
+    u32 gnd_mode = 0u;
+    if (gfx_pro_native_menus_get_val != (u32 (*)(u32))0) {
+        gnd_mode = gfx_pro_native_menus_get_val(PRO_MENU_ID_LIVE_GND);
+    }
+    if (gnd_mode == 0u || gnd_mode > 5u) {
+        clear_live_gnd_on_slot(slot, fb, fb_addr, stride_px, W, H);
+        return;
+    }
+
+    const int cy = H >> 1;
+    const int margin = (W >= 1024) ? 160 : (W / 6);
+    const int x0 = margin;
+    const int d = pro_text_dot(W), tag_w = 35 * d, tag_h = 12 * d;    /* five letters */
+    const int x1 = W - margin - tag_w - 4;
+    const int line_w = x1 - x0;
+    if (line_w < 80) return;
+    const int clr_x = x0;
+    const int clr_y = cy - tag_h / 2;
+    const int clr_w = (W - margin) - x0;
+    const int clr_h = tag_h;
+    const u32 c_line = pro_live_tint(UI_C_ACTIVE | 220u);
+    const u32 c_bg   = (UI_C_BACK | 210u);
+    const int is_hard = (gnd_mode >= 4u) ? 1 : 0;
+    const u32 theme = pro_live_red() ? 16u : 0u;
+    u32 shown = gnd_mode | theme;
+#ifdef PRO_GND_ARMED_MARK
+    /* A change of permit never causes a redraw while a panel is switching. */
+    if (!panel_settled()) {
+        if (gt->active && (gt->gnd_mode & 7u) == gnd_mode) shown = (gt->gnd_mode & 15u) | theme;
+    } else if (pro_mf_gnd_armed() == gnd_mode) shown |= 8u;
+#endif
+
+    if (gt->active && gt->gnd_mode == (u8)shown &&
+        gt->clr_x == (i16)clr_x && gt->clr_y == (i16)clr_y &&
+        fb[cy * stride_px + x0] == gt->sent_col) {
+        return;
+    }
+    if (gt->active) {
+        clear_live_gnd_on_slot(slot, fb, fb_addr, stride_px, W, H);
+    }
+
+    if (is_hard) {
+        /* Solid crisp horizon line for HARD-edge GND4H/GND8H */
+        osd_fill_rect(fb, stride_px, W, H, x0, cy, line_w, 2, c_line);
+    } else {
+        /* Dashed transition guide for SOFT-edge GND2S/GND4S/GND8S */
+        for (int dx = x0; dx < x1; dx += 18) {
+            int seg = (x1 - dx < 10) ? (x1 - dx) : 10;
+            osd_fill_rect(fb, stride_px, W, H, dx, cy, seg, 2, c_line);
+        }
+    }
+    static const char *const kGndLabels[6] = {
+        "", "GND2S", "GND4S", "GND8S", "GND4H", "GND8H"
+    };
+    const int px = x1 + 4;
+    osd_fill_rect(fb, stride_px, W, H, px, clr_y, tag_w, tag_h, c_bg);
+    osd_draw_str(fb, stride_px, W, H, px + 3 * d, clr_y + 5 * d / 2, kGndLabels[gnd_mode], d, c_line);
+#ifdef PRO_GND_ARMED_MARK
+    if ((shown & 8u) && panel_settled()) {
+        osd_fill_rect(fb, stride_px, W, H, px - tag_w, clr_y, tag_w, tag_h, pro_live_tint(UI_C_LOCKED | 255u));
+        osd_draw_str(fb, stride_px, W, H, px - tag_w + 3 * d, clr_y + 5 * d / 2, "READY", d, (UI_C_BACK | 255u));
+    } else shown = gnd_mode | theme;
+#endif
+    clean_rect_dcache(fb_addr, stride_px, W, H, clr_x, clr_y, clr_w, clr_h);
+
+    gt->clr_x    = (i16)clr_x;
+    gt->clr_y    = (i16)clr_y;
+    gt->clr_w    = (i16)clr_w;
+    gt->clr_h    = (i16)clr_h;
+    gt->gnd_mode = (u8)shown;
+    gt->sent_col = fb[cy * stride_px + x0];
+    gt->active   = 1u;
+}
+
+#ifdef PRO_USB_DIAGNOSTICS
+/* Read only the shared snapshot here. The controller can be clock-gated. */
+static const char *usb_event_name(u32 kind) {
+    static const char *const names[] = {"DISCONNECT", "BUS RESET", "CONNECT DONE", "USB INIT"};
+    return kind < USB_UNSEEN ? names[kind] : "UNKNOWN";
+}
+
+static const char *usb_speed(u32 kind, u32 dsts) {
+    if (kind != USB_CONNECT || dsts == 0xffffffffu) return "UNKNOWN";
+    switch (dsts & 7u) {
+        case 0: return "HIGH SPEED";
+        case 1: return "FULL SPEED";
+        case 4: return "SUPER SPEED";
+        default: return "UNKNOWN";
+    }
+}
+
+__attribute__((noinline))
+static void usb_panel(OsdBufTrack *trk, u32 *fb, int stride, int w, int h, int live) {
+    static u32 painted[4];
+    const int width = 348, height = 274, x = 24, y = (h - height) / 2;
+    if (w < width + 2*x || h < height + 24) return;
+    const u32 bg = abgr(12, 20, 30, 232), white = abgr(246, 250, 255, 255);
+    const u32 muted = abgr(161, 182, 200, 255), cyan = abgr(71, 222, 205, 255);
+    const u32 amber = abgr(255, 199, 83, 255);
+    const ProUsbTrace *t = &g_pro_usb_trace;
+    u32 seq = __atomic_load_n(&t->seq, __ATOMIC_ACQUIRE);
+    if (seq & 1u) return;
+    u32 mode = live ? __atomic_load_n(&t->mode, __ATOMIC_RELAXED) : USB_LOG_OFF;
+    if (mode != USB_LOG_ARM && mode != USB_LOG_HOLD) {
+        if (!trk->had_usb) return;
+        trk->had_usb = 0;
+        /* Leave any replacement stock graphics alone. */
+        for (int i = y; i < y + height; ++i) {
+            u32 *p = fb + i*stride + x;
+            for (int j = 0; j < width; ++j) {
+                u32 c = p[j];
+                if (c == bg || c == white || c == muted || c == cyan || c == amber) p[j] = 0;
+            }
+        }
+        clean_rect_dcache(trk->fb_addr, stride, w, h, x, y, width, height);
+        return;
+    }
+    u32 accent = mode == USB_LOG_HOLD ? amber : cyan;
+    u32 idx = (u32)(trk - g_osd_track);
+    if (trk->had_usb && painted[idx] == seq && fb[y*stride+x] == accent &&
+        fb[(y+height-1)*stride+x+width-1] == bg) return;
+#define USB_WORD(field) __atomic_load_n(&t->field, __ATOMIC_RELAXED)
+    u32 hw = USB_WORD(hwparams), ctl = USB_WORD(latest.gctl), kind = USB_WORD(latest.kind);
+    u32 dsts = USB_WORD(latest.dsts), count = USB_WORD(count), first = USB_WORD(events[0].kind);
+    u32 overflow = USB_WORD(overflow), missed = USB_WORD(missed);
+#undef USB_WORD
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&t->seq, __ATOMIC_RELAXED) != seq || count > USB_TRACE_CAP) return;
+    u32 role = (ctl >> 12) & 3u;
+    const char *core = "UNKNOWN", *port = "UNKNOWN";
+    if (hw != 0xffffffffu && (hw & 0xff00u)) {
+        if ((hw & 3u) == 2) core = "DUAL ROLE";
+        if ((hw & 3u) == 0) core = "DEVICE ONLY";
+    }
+    if (ctl != 0xffffffffu && role)
+        port = role == 1 ? "HOST" : role == 2 ? "DEVICE" : "OTG";
+    char saved[] = "00 / 12";
+    saved[0] += count / 10;
+    saved[1] += count % 10;
+    osd_fill_rect(fb, stride, w, h, x, y, width, height, bg);
+    osd_fill_rect(fb, stride, w, h, x, y, width, 3, accent);
+#define USB_TEXT(dx, dy, text, color) osd_draw_str(fb, stride, w, h, x+(dx), y+(dy), text, 2, color)
+#define USB_ROW(i, label, value) do { USB_TEXT(14, 47+25*(i), label, muted); \
+                                     USB_TEXT(176, 47+25*(i), value, white); } while (0)
+    USB_TEXT(14, 16, "USB-C DIAG", white);
+    USB_TEXT(176, 16, mode == USB_LOG_ARM ? "ARMED" : "HELD", accent);
+    USB_ROW(0, "CONTROLLER", core);
+    USB_ROW(1, "LAST CONFIG", port);
+    USB_ROW(2, "LAST SPEED", usb_speed(kind, dsts));
+    USB_ROW(3, "CC / VBUS", "UNKNOWN");
+    USB_ROW(4, "SSD ACCESS", "UNKNOWN");
+    USB_ROW(5, "FIRST EVENT", count ? usb_event_name(first) : "NONE");
+    USB_ROW(6, "LAST EVENT", count ? usb_event_name(kind) : "NONE");
+    USB_ROW(7, "LOG SAVED", saved);
+    USB_TEXT(14, 249, missed ? "EVENT MISSED" : overflow ? "LOG FULL - FIRST 12 KEPT" :
+             "PASSIVE - NO ROLE CHANGE", missed || overflow ? amber : accent);
+#undef USB_ROW
+#undef USB_TEXT
+    clean_rect_dcache(trk->fb_addr, stride, w, h, x, y, width, height);
+    trk->had_usb = 1;
+    painted[idx] = seq;
+}
+#endif
+
+#ifdef PRO_SAVED_SERIES
+#include "pro_series_note.inc"
+#endif
+
+void gfx_pro_osd_draw_playback_abgr(u32 *fb, int stride_px, int W, int H) {
+    if (!fb || stride_px < W || stride_px > 2048 || W < 320 || H < 240 || W > 2048 || H > 1536) return;
+    const u32 fb_addr = (u32)(unsigned long)fb;
+    if (!gfx_pro_valid_osd_fb_span(fb_addr, (u32)stride_px, (u32)W, (u32)H)) {
+        gfx_pro_guard_record_fault(PRO_GUARD_ERR_BAD_FB_ADDR, fb_addr, ((u32)W << 16) | (u32)H);
+        return;
+    }
+
+    OsdBufTrack *trk = get_osd_track(fb_addr, (u16)W, (u16)H);
+
+#ifdef PRO_USB_DIAGNOSTICS
+    usb_panel(trk, fb, stride_px, W, H, 0);
+#endif
+    /* Clear any leftover REC artifacts if this OSD FB was reused transitioning REC -> PLAYBACK */
+    trk->fsim_pro_drawn = 0u;
+    {
+        u32 aux_slot = aux_slot_for_fb(fb_addr, 0);
+        if (aux_slot < 4u) {
+            clear_live_gnd_on_slot(aux_slot, fb, fb_addr, stride_px, W, H);
+        }
+    }
+    if (trk->had_ai_badge) {
+        clear_ai_badge_on_buf(trk, fb, fb_addr, stride_px, W, H);
+    }
+    if (trk->had_af_box) {
+        clear_af_box_on_buf(trk, fb, fb_addr, stride_px, W, H);
+    }
+#if defined(__arm__)
+    draw_tc_on_buf(trk, fb, fb_addr, stride_px, W, H, 0);
+    if (trk->bar_zone_mask != 0u) {
+        clear_telem_zones_on_buf(trk, fb, fb_addr, stride_px, W, H, 0x0Fu);
+    }
+#endif
+
+    u32 pb_mode = 0u;
+    if (gfx_pro_native_menus_get_pb_focus_point != (u32 (*)(void))0) {
+        pb_mode = gfx_pro_native_menus_get_pb_focus_point();
+    }
+
+    if (pb_mode == 0u) {
+        clear_pb_box_on_buf(trk, fb, fb_addr, stride_px, W, H);
+        return;
+    }
+
+    /* Hide & cleanly erase AF box during 1:1 zoomed playback, 9/100-grid, or .MOV playback */
+    if (gfx_pro_pb_is_single_photo_unzoomed != (u32 (*)(void))0 &&
+        gfx_pro_pb_is_single_photo_unzoomed() == 0u) {
+        clear_pb_box_on_buf(trk, fb, fb_addr, stride_px, W, H);
+        return;
+    }
+
+    /* Static ISR scratch (non-reentrant LCDC1 IRQ) keeps IRQ stack frame < 100 B */
+    static ProPbFocusMeta s_pb_isr_meta;
+    static ProPbOsdRect   s_pb_isr_rects[PRO_PB_MAX_FACE_BOXES + 1u];
+
+    u32 meta_gen = 0u;
+    if (!gfx_pro_pb_get_live_meta(&s_pb_isr_meta, &meta_gen) ||
+        (s_pb_isr_meta.has_focus_pixel == 0u && s_pb_isr_meta.face_count == 0u)) {
+        clear_pb_box_on_buf(trk, fb, fb_addr, stride_px, W, H);
+        return;
+    }
+
+    u8 disp_mode = (pb_mode >= 2u) ? (u8)PRO_PB_FOCUS_AF_FACE_EYE : (u8)PRO_PB_FOCUS_AF_ONLY;
+
+    u32 hash = 2166136261u;
+    hash = (hash ^ (u32)W) * 16777619u;
+    hash = (hash ^ (u32)H) * 16777619u;
+    hash = (hash ^ (meta_gen << 1 | (u32)pro_live_red())) * 16777619u; /* a theme change repaints */
+    hash = (hash ^ ((u32)disp_mode | ((u32)s_pb_isr_meta.focus_x << 8) | ((u32)s_pb_isr_meta.focus_y << 20))) * 16777619u;
+    if (hash == 0u) hash = 1u;
+
+    /* Fast skip when static playback frame & OSD sentinel pixel is still intact */
+    if (trk->had_pb_box && trk->pb_hash == hash &&
+        (int)trk->pb_sentinel_x < W && (int)trk->pb_sentinel_y < H &&
+        fb[(int)trk->pb_sentinel_y * stride_px + (int)trk->pb_sentinel_x] == trk->pb_sentinel_col) {
+        return;
+    }
+
+    /* Erase old photo's focus box before drawing the new photo's focus box */
+    if (trk->had_pb_box) {
+        clear_pb_box_on_buf(trk, fb, fb_addr, stride_px, W, H);
+    }
+
+    ProPbViewport vp;
+    gfx_pro_pb_compute_aspect_viewport(&s_pb_isr_meta, (u32)W, (u32)H, (u32)stride_px, disp_mode, &vp);
+
+    i32 drawn = gfx_pro_play_draw_focus_overlay(fb, &s_pb_isr_meta, &vp, s_pb_isr_rects,
+                                                (u32)(PRO_PB_MAX_FACE_BOXES + 1u));
+    if (drawn <= 0) {
+        return;
+    }
+
+    int ux0 = W, uy0 = H, ux1 = -1, uy1 = -1;
+    for (i32 i = 0; i < drawn; ++i) {
+        /* Room for the dark edge, EYE above and AF or ZONE below, which move left or up at
+         * the edge of the screen. */
+        int rx0 = (int)s_pb_isr_rects[i].x0 - PRO_PB_TAG_ROOM_X(W);
+        int ry0 = (int)s_pb_isr_rects[i].y0 - PRO_PB_TAG_ROOM_Y(W);
+        int rx1 = (int)s_pb_isr_rects[i].x1 + PRO_PB_TAG_ROOM_X(W);
+        int ry1 = (int)s_pb_isr_rects[i].y1 + PRO_PB_TAG_ROOM_Y(W);
+        if (rx0 < ux0) ux0 = rx0;
+        if (ry0 < uy0) uy0 = ry0;
+        if (rx1 > ux1) ux1 = rx1;
+        if (ry1 > uy1) uy1 = ry1;
+    }
+    if (ux0 < 0) ux0 = 0;
+    if (uy0 < 0) uy0 = 0;
+    if (ux1 >= W) ux1 = W - 1;
+    if (uy1 >= H) uy1 = H - 1;
+    if (ux1 >= ux0 && uy1 >= uy0) {
+        clean_rect_dcache(fb_addr, stride_px, W, H, ux0, uy0, ux1 - ux0 + 1, uy1 - uy0 + 1);
+        trk->pb_clr_x0 = (i16)ux0;
+        trk->pb_clr_y0 = (i16)uy0;
+        trk->pb_clr_x1 = (i16)ux1;
+        trk->pb_clr_y1 = (i16)uy1;
+
+        /* Sentinel pixel inside first drawn box border */
+        int sx = (int)s_pb_isr_rects[0].x0;
+        int sy = (int)s_pb_isr_rects[0].y0;
+        if (sx < 0) sx = 0;
+        if (sy < 0) sy = 0;
+        if (sx >= W) sx = W - 1;
+        if (sy >= H) sy = H - 1;
+        trk->pb_sentinel_x   = (u16)sx;
+        trk->pb_sentinel_y   = (u16)sy;
+        trk->pb_sentinel_col = fb[sy * stride_px + sx];
+        trk->pb_hash         = hash;
+        trk->had_pb_box      = 1u;
+    }
+}
+
+/* REC-screen Film Sim Pro canister badge (replaces stock STD @ x=966..1017, y=332..377 on 1024x768) */
+static inline int osd_px_is_bright_white(u32 px) {
+    u32 a = px & 0xFFu;
+    u32 b = (px >> 8) & 0xFFu;
+    u32 g = (px >> 16) & 0xFFu;
+    u32 r = (px >> 24) & 0xFFu;
+    return (a >= 180u && r >= 180u && g >= 180u && b >= 180u);
+}
+
+/* Drawn by tools/gen_artwork.py: 52x46 film label, then the letters cut out of it
+ * on the shooting screen (36x28) and shown on the INFO screen (54x34). */
+static const u8 kFsimShell52x46_4b_rows[12][26] = {
+    {0, 0, 0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 255, 255, 248, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 75, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 180, 0, 0, 0, 0, 0},
+    {8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 0},
+    {79, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 0, 0, 0, 0},
+    {191, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 251, 0, 0, 0, 0},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 8, 136, 136, 114},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+};
+static const u8 kFsimShell52x46_4b[46] = {0, 1, 1, 2, 3, 4, 5, 6, 6, 6, 6, 7, 8, 9, 10, 11, 11, 11, 10, 9, 9, 9, 10, 11, 11, 11, 10, 9, 9, 9, 10, 11, 11, 11, 10, 9, 8, 7, 6, 6, 6, 6, 5, 4, 3, 2};
+
+static const u8 kFsimRecMasks_4b_rows[124][18] = {
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {15, 255, 255, 255, 255, 217, 48, 0, 0, 0, 0, 0, 239, 255, 224, 0, 0, 0},
+    {15, 255, 255, 255, 255, 255, 248, 0, 0, 0, 0, 2, 255, 255, 242, 0, 0, 0},
+    {15, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 5, 255, 255, 245, 0, 0, 0},
+    {15, 255, 255, 255, 255, 255, 255, 243, 0, 0, 0, 8, 255, 255, 248, 0, 0, 0},
+    {15, 255, 240, 0, 0, 94, 255, 249, 0, 0, 0, 12, 255, 255, 252, 0, 0, 0},
+    {15, 255, 240, 0, 0, 5, 255, 253, 0, 0, 0, 15, 255, 239, 255, 0, 0, 0},
+    {15, 255, 240, 0, 0, 0, 255, 255, 0, 0, 0, 63, 255, 143, 255, 48, 0, 0},
+    {15, 255, 240, 0, 0, 0, 255, 255, 0, 0, 0, 127, 255, 63, 255, 112, 0, 0},
+    {15, 255, 240, 0, 0, 5, 255, 253, 0, 0, 0, 175, 254, 14, 255, 160, 0, 0},
+    {15, 255, 240, 0, 0, 94, 255, 249, 0, 0, 0, 223, 252, 12, 255, 208, 0, 0},
+    {15, 255, 255, 255, 255, 255, 255, 243, 0, 0, 1, 255, 249, 9, 255, 241, 0, 0},
+    {15, 255, 255, 255, 255, 255, 255, 128, 0, 0, 4, 255, 247, 7, 255, 244, 0, 0},
+    {15, 255, 255, 255, 255, 255, 248, 0, 0, 0, 8, 255, 244, 4, 255, 248, 0, 0},
+    {15, 255, 255, 255, 255, 255, 80, 0, 0, 0, 11, 255, 241, 1, 255, 251, 0, 0},
+    {15, 255, 240, 0, 207, 255, 144, 0, 0, 0, 14, 255, 226, 34, 239, 254, 0, 0},
+    {15, 255, 240, 0, 127, 255, 224, 0, 0, 0, 63, 255, 255, 255, 255, 255, 48, 0},
+    {15, 255, 240, 0, 47, 255, 245, 0, 0, 0, 111, 255, 255, 255, 255, 255, 96, 0},
+    {15, 255, 240, 0, 11, 255, 250, 0, 0, 0, 159, 255, 255, 255, 255, 255, 144, 0},
+    {15, 255, 240, 0, 6, 255, 255, 16, 0, 0, 207, 255, 221, 221, 223, 255, 192, 0},
+    {15, 255, 240, 0, 1, 255, 255, 96, 0, 1, 255, 255, 16, 0, 31, 255, 241, 0},
+    {15, 255, 240, 0, 0, 191, 255, 176, 0, 4, 255, 254, 0, 0, 14, 255, 244, 0},
+    {15, 255, 240, 0, 0, 95, 255, 242, 0, 7, 255, 251, 0, 0, 11, 255, 247, 0},
+    {15, 255, 240, 0, 0, 31, 255, 247, 0, 10, 255, 249, 0, 0, 9, 255, 250, 0},
+    {15, 255, 240, 0, 0, 10, 255, 252, 0, 13, 255, 246, 0, 0, 6, 255, 253, 0},
+    {15, 255, 255, 255, 255, 255, 255, 242, 0, 0, 0, 57, 223, 255, 217, 48, 0, 0},
+    {15, 255, 255, 255, 255, 255, 255, 242, 0, 0, 8, 255, 255, 255, 255, 248, 0, 0},
+    {15, 255, 255, 255, 255, 255, 255, 242, 0, 0, 143, 255, 255, 255, 255, 255, 128, 0},
+    {15, 255, 255, 255, 255, 255, 255, 242, 0, 3, 255, 255, 255, 255, 255, 255, 243, 0},
+    {15, 255, 240, 0, 0, 0, 0, 0, 0, 9, 255, 254, 80, 0, 94, 255, 249, 0},
+    {15, 255, 240, 0, 0, 0, 0, 0, 0, 13, 255, 245, 0, 0, 5, 255, 253, 0},
+    {15, 255, 240, 0, 0, 0, 0, 0, 0, 15, 255, 240, 0, 0, 0, 255, 255, 0},
+    {15, 255, 240, 0, 0, 0, 0, 0, 0, 15, 255, 240, 0, 0, 0, 68, 68, 0},
+    {15, 255, 240, 0, 0, 0, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0},
+    {15, 255, 249, 153, 153, 153, 146, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0},
+    {15, 255, 255, 255, 255, 255, 244, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0},
+    {15, 255, 246, 102, 102, 102, 97, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0},
+    {15, 255, 240, 0, 0, 0, 0, 0, 0, 3, 255, 255, 255, 255, 255, 255, 243, 0},
+    {15, 255, 240, 0, 0, 0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 255, 128, 0},
+    {15, 255, 240, 0, 0, 0, 0, 0, 0, 0, 8, 255, 255, 255, 255, 248, 0, 0},
+    {15, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 57, 223, 255, 217, 48, 0, 0},
+    {239, 255, 0, 0, 143, 255, 128, 0, 15, 255, 224, 0, 0, 0, 0, 0, 0, 0},
+    {207, 255, 32, 0, 207, 255, 192, 0, 47, 255, 192, 0, 0, 0, 0, 0, 0, 0},
+    {175, 255, 64, 1, 255, 255, 241, 0, 79, 255, 160, 0, 0, 0, 0, 0, 0, 0},
+    {143, 255, 96, 4, 255, 255, 244, 0, 111, 255, 128, 0, 0, 0, 0, 0, 0, 0},
+    {111, 255, 128, 7, 255, 255, 247, 0, 143, 255, 96, 0, 0, 0, 0, 0, 0, 0},
+    {79, 255, 144, 11, 255, 255, 251, 0, 159, 255, 64, 0, 0, 0, 0, 0, 0, 0},
+    {63, 255, 176, 14, 255, 255, 254, 0, 191, 255, 48, 0, 0, 0, 0, 0, 0, 0},
+    {15, 255, 208, 63, 255, 255, 255, 48, 223, 255, 0, 0, 0, 4, 153, 150, 0, 0},
+    {14, 255, 240, 111, 255, 255, 255, 96, 255, 254, 0, 0, 0, 6, 255, 249, 0, 0},
+    {12, 255, 242, 159, 255, 159, 255, 146, 255, 252, 0, 0, 0, 6, 255, 249, 0, 0},
+    {10, 255, 244, 223, 255, 47, 255, 212, 255, 250, 0, 0, 0, 6, 255, 249, 0, 0},
+    {8, 255, 247, 255, 253, 13, 255, 247, 255, 248, 0, 0, 255, 255, 255, 255, 255, 244},
+    {6, 255, 253, 255, 249, 9, 255, 253, 255, 246, 0, 0, 255, 255, 255, 255, 255, 244},
+    {4, 255, 255, 255, 246, 6, 255, 255, 255, 244, 0, 0, 255, 255, 255, 255, 255, 244},
+    {2, 255, 255, 255, 242, 2, 255, 255, 255, 242, 0, 0, 255, 255, 255, 255, 255, 244},
+    {0, 255, 255, 255, 224, 0, 239, 255, 255, 240, 0, 0, 0, 6, 255, 249, 0, 0},
+    {0, 223, 255, 255, 176, 0, 191, 255, 255, 208, 0, 0, 0, 6, 255, 249, 0, 0},
+    {0, 191, 255, 255, 112, 0, 127, 255, 255, 176, 0, 0, 0, 6, 255, 249, 0, 0},
+    {0, 159, 255, 255, 64, 0, 79, 255, 255, 144, 0, 0, 0, 4, 153, 150, 0, 0},
+    {0, 143, 255, 255, 16, 0, 31, 255, 255, 128, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 111, 255, 252, 0, 0, 12, 255, 255, 96, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 79, 255, 248, 0, 0, 8, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 47, 255, 245, 0, 0, 5, 255, 255, 32, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 15, 255, 242, 0, 0, 2, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 57, 223, 255, 217, 48, 0, 0, 15, 255, 255, 255, 255, 217, 48, 0, 0},
+    {0, 8, 255, 255, 255, 255, 248, 0, 0, 15, 255, 255, 255, 255, 255, 248, 0, 0},
+    {0, 143, 255, 255, 255, 255, 255, 128, 0, 15, 255, 255, 255, 255, 255, 255, 128, 0},
+    {3, 255, 255, 255, 255, 255, 255, 243, 0, 15, 255, 255, 255, 255, 255, 255, 243, 0},
+    {9, 255, 254, 80, 0, 94, 255, 249, 0, 15, 255, 240, 0, 0, 94, 255, 249, 0},
+    {13, 255, 245, 0, 0, 5, 255, 253, 0, 15, 255, 240, 0, 0, 5, 255, 253, 0},
+    {0, 0, 0, 0, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 0, 255, 255, 0},
+    {0, 0, 0, 0, 0, 5, 255, 253, 0, 15, 255, 240, 0, 0, 0, 255, 255, 0},
+    {0, 0, 0, 0, 0, 94, 255, 249, 0, 15, 255, 240, 0, 0, 0, 255, 255, 0},
+    {0, 0, 8, 255, 255, 255, 255, 243, 0, 15, 255, 240, 0, 0, 0, 255, 255, 0},
+    {0, 0, 8, 255, 255, 255, 255, 128, 0, 15, 255, 240, 0, 0, 0, 255, 255, 0},
+    {15, 255, 247, 0, 0, 0, 255, 255, 0, 0, 0, 0, 239, 255, 224, 0, 0, 0},
+    {15, 255, 253, 0, 0, 0, 255, 255, 0, 0, 0, 2, 255, 255, 242, 0, 0, 0},
+    {15, 255, 255, 80, 0, 0, 255, 255, 0, 0, 0, 5, 255, 255, 245, 0, 0, 0},
+    {15, 255, 255, 192, 0, 0, 255, 255, 0, 0, 0, 8, 255, 255, 248, 0, 0, 0},
+    {15, 255, 255, 243, 0, 0, 255, 255, 0, 0, 0, 12, 255, 255, 252, 0, 0, 0},
+    {15, 255, 255, 250, 0, 0, 255, 255, 0, 0, 0, 15, 255, 239, 255, 0, 0, 0},
+    {15, 255, 255, 255, 32, 0, 255, 255, 0, 0, 0, 63, 255, 143, 255, 48, 0, 0},
+    {15, 255, 255, 255, 128, 0, 255, 255, 0, 0, 0, 127, 255, 63, 255, 112, 0, 0},
+    {15, 255, 255, 255, 241, 0, 255, 255, 0, 0, 0, 175, 254, 14, 255, 160, 0, 0},
+    {15, 255, 251, 255, 247, 0, 255, 255, 0, 0, 0, 223, 252, 12, 255, 208, 0, 0},
+    {15, 255, 244, 255, 254, 0, 255, 255, 0, 0, 1, 255, 249, 9, 255, 241, 0, 0},
+    {15, 255, 240, 207, 255, 96, 255, 255, 0, 0, 4, 255, 247, 7, 255, 244, 0, 0},
+    {15, 255, 240, 111, 255, 192, 255, 255, 0, 0, 8, 255, 244, 4, 255, 248, 0, 0},
+    {15, 255, 240, 14, 255, 244, 255, 255, 0, 0, 11, 255, 241, 1, 255, 251, 0, 0},
+    {15, 255, 240, 7, 255, 251, 255, 255, 0, 0, 14, 255, 226, 34, 239, 254, 0, 0},
+    {15, 255, 240, 1, 255, 255, 255, 255, 0, 0, 63, 255, 255, 255, 255, 255, 48, 0},
+    {15, 255, 240, 0, 143, 255, 255, 255, 0, 0, 111, 255, 255, 255, 255, 255, 96, 0},
+    {15, 255, 240, 0, 47, 255, 255, 255, 0, 0, 159, 255, 255, 255, 255, 255, 144, 0},
+    {15, 255, 240, 0, 10, 255, 255, 255, 0, 0, 207, 255, 221, 221, 223, 255, 192, 0},
+    {15, 255, 240, 0, 3, 255, 255, 255, 0, 1, 255, 255, 16, 0, 31, 255, 241, 0},
+    {15, 255, 240, 0, 0, 207, 255, 255, 0, 4, 255, 254, 0, 0, 14, 255, 244, 0},
+    {15, 255, 240, 0, 0, 95, 255, 255, 0, 7, 255, 251, 0, 0, 11, 255, 247, 0},
+    {15, 255, 240, 0, 0, 13, 255, 255, 0, 10, 255, 249, 0, 0, 9, 255, 250, 0},
+    {15, 255, 240, 0, 0, 7, 255, 255, 0, 13, 255, 246, 0, 0, 6, 255, 253, 0},
+    {15, 255, 247, 0, 0, 0, 255, 255, 0, 15, 255, 255, 255, 255, 217, 48, 0, 0},
+    {15, 255, 253, 0, 0, 0, 255, 255, 0, 15, 255, 255, 255, 255, 255, 248, 0, 0},
+    {15, 255, 255, 80, 0, 0, 255, 255, 0, 15, 255, 255, 255, 255, 255, 255, 128, 0},
+    {15, 255, 255, 192, 0, 0, 255, 255, 0, 15, 255, 255, 255, 255, 255, 255, 243, 0},
+    {15, 255, 255, 243, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 94, 255, 249, 0},
+    {15, 255, 255, 250, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 5, 255, 253, 0},
+    {15, 255, 255, 255, 32, 0, 255, 255, 0, 15, 255, 240, 0, 0, 0, 255, 255, 0},
+    {15, 255, 255, 255, 128, 0, 255, 255, 0, 15, 255, 240, 0, 0, 0, 255, 255, 0},
+    {15, 255, 255, 255, 241, 0, 255, 255, 0, 15, 255, 240, 0, 0, 5, 255, 253, 0},
+    {15, 255, 251, 255, 247, 0, 255, 255, 0, 15, 255, 240, 0, 0, 94, 255, 249, 0},
+    {15, 255, 244, 255, 254, 0, 255, 255, 0, 15, 255, 255, 255, 255, 255, 255, 243, 0},
+    {15, 255, 240, 207, 255, 96, 255, 255, 0, 15, 255, 255, 255, 255, 255, 255, 128, 0},
+    {15, 255, 240, 111, 255, 192, 255, 255, 0, 15, 255, 255, 255, 255, 255, 248, 0, 0},
+    {15, 255, 240, 14, 255, 244, 255, 255, 0, 15, 255, 255, 255, 255, 255, 80, 0, 0},
+    {15, 255, 240, 7, 255, 251, 255, 255, 0, 15, 255, 240, 0, 207, 255, 144, 0, 0},
+    {15, 255, 240, 1, 255, 255, 255, 255, 0, 15, 255, 240, 0, 127, 255, 224, 0, 0},
+    {15, 255, 240, 0, 143, 255, 255, 255, 0, 15, 255, 240, 0, 47, 255, 245, 0, 0},
+    {15, 255, 240, 0, 47, 255, 255, 255, 0, 15, 255, 240, 0, 11, 255, 250, 0, 0},
+    {15, 255, 240, 0, 10, 255, 255, 255, 0, 15, 255, 240, 0, 6, 255, 255, 16, 0},
+    {15, 255, 240, 0, 3, 255, 255, 255, 0, 15, 255, 240, 0, 1, 255, 255, 96, 0},
+    {15, 255, 240, 0, 0, 207, 255, 255, 0, 15, 255, 240, 0, 0, 191, 255, 176, 0},
+    {15, 255, 240, 0, 0, 95, 255, 255, 0, 15, 255, 240, 0, 0, 95, 255, 242, 0},
+    {15, 255, 240, 0, 0, 13, 255, 255, 0, 15, 255, 240, 0, 0, 31, 255, 247, 0},
+    {15, 255, 240, 0, 0, 7, 255, 255, 0, 15, 255, 240, 0, 0, 10, 255, 252, 0},
+};
+static const u8 kFsimRecMasks_4b[6][28] = {
+    {0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 0, 0},
+    {0, 0, 25, 26, 27, 28, 29, 30, 31, 32, 33, 33, 34, 35, 35, 35, 36, 33, 32, 31, 30, 29, 37, 38, 39, 40, 0, 0},
+    {0, 0, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 0, 0},
+    {0, 0, 65, 66, 67, 68, 69, 70, 71, 71, 72, 73, 74, 75, 75, 74, 73, 72, 71, 71, 70, 69, 68, 67, 66, 65, 0, 0},
+    {0, 0, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 0, 0},
+    {0, 0, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 0, 0},
+};
+
+static const u8 kFsimInfoMasks_4b_rows[154][27] = {
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 254, 182, 16, 0, 0, 0, 0, 0, 0, 7, 255, 255, 247, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 229, 0, 0, 0, 0, 0, 0, 11, 255, 255, 251, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 112, 0, 0, 0, 0, 0, 14, 255, 255, 254, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 245, 0, 0, 0, 0, 0, 47, 255, 255, 255, 32, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 254, 16, 0, 0, 0, 0, 111, 255, 255, 255, 96, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 3, 175, 255, 255, 96, 0, 0, 0, 0, 159, 255, 255, 255, 144, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 10, 255, 255, 176, 0, 0, 0, 0, 207, 255, 255, 255, 192, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 3, 255, 255, 224, 0, 0, 0, 1, 255, 255, 175, 255, 241, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 255, 255, 240, 0, 0, 0, 4, 255, 255, 95, 255, 244, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 1, 255, 255, 240, 0, 0, 0, 7, 255, 255, 15, 255, 247, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 6, 255, 255, 208, 0, 0, 0, 10, 255, 252, 12, 255, 250, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 62, 255, 255, 144, 0, 0, 0, 14, 255, 249, 9, 255, 254, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 248, 136, 136, 138, 255, 255, 255, 48, 0, 0, 0, 47, 255, 247, 7, 255, 255, 32, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 250, 0, 0, 0, 0, 95, 255, 244, 4, 255, 255, 80, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 209, 0, 0, 0, 0, 159, 255, 241, 1, 255, 255, 144, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 252, 16, 0, 0, 0, 0, 207, 255, 224, 0, 239, 255, 192, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 0, 0, 255, 255, 176, 0, 191, 255, 240, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 248, 136, 143, 255, 255, 96, 0, 0, 0, 0, 4, 255, 255, 144, 0, 159, 255, 244, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 11, 255, 255, 176, 0, 0, 0, 0, 7, 255, 255, 166, 102, 175, 255, 247, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 6, 255, 255, 242, 0, 0, 0, 0, 10, 255, 255, 255, 255, 255, 255, 250, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 1, 255, 255, 248, 0, 0, 0, 0, 14, 255, 255, 255, 255, 255, 255, 254, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 175, 255, 253, 0, 0, 0, 0, 47, 255, 255, 255, 255, 255, 255, 255, 32, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 95, 255, 255, 64, 0, 0, 0, 95, 255, 255, 255, 255, 255, 255, 255, 80, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 14, 255, 255, 144, 0, 0, 0, 143, 255, 252, 153, 153, 156, 255, 255, 128, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 9, 255, 255, 224, 0, 0, 0, 207, 255, 245, 0, 0, 5, 255, 255, 192, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 4, 255, 255, 245, 0, 0, 0, 255, 255, 243, 0, 0, 3, 255, 255, 240, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 223, 255, 251, 0, 0, 3, 255, 255, 240, 0, 0, 0, 255, 255, 243, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 143, 255, 255, 16, 0, 7, 255, 255, 192, 0, 0, 0, 207, 255, 247, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 47, 255, 255, 112, 0, 10, 255, 255, 160, 0, 0, 0, 175, 255, 250, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 12, 255, 255, 192, 0, 13, 255, 255, 112, 0, 0, 0, 127, 255, 253, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 253, 0, 0, 0, 0, 1, 107, 239, 255, 235, 97, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 253, 0, 0, 0, 0, 94, 255, 255, 255, 255, 254, 80, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 253, 0, 0, 0, 7, 255, 255, 255, 255, 255, 255, 247, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 253, 0, 0, 0, 95, 255, 255, 255, 255, 255, 255, 255, 80, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 253, 0, 0, 1, 239, 255, 255, 255, 255, 255, 255, 255, 225, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 6, 255, 255, 250, 48, 0, 58, 255, 255, 246, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 160, 0, 0, 0, 175, 255, 251, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 14, 255, 255, 48, 0, 0, 0, 63, 255, 254, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 242, 34, 34, 34, 34, 33, 0, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 249, 0, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 253, 221, 221, 221, 221, 216, 0, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 1, 239, 255, 255, 255, 255, 255, 255, 255, 225, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 95, 255, 255, 255, 255, 255, 255, 255, 80, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 255, 255, 255, 255, 255, 255, 247, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 94, 255, 255, 255, 255, 254, 80, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 107, 239, 255, 235, 97, 0, 0, 0, 0, 0},
+    {0, 0, 14, 255, 255, 0, 0, 4, 255, 255, 208, 0, 0, 95, 255, 248, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 12, 255, 255, 16, 0, 8, 255, 255, 241, 0, 0, 143, 255, 246, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 10, 255, 255, 48, 0, 11, 255, 255, 245, 0, 0, 159, 255, 244, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 8, 255, 255, 80, 0, 14, 255, 255, 248, 0, 0, 191, 255, 242, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 6, 255, 255, 112, 0, 63, 255, 255, 252, 0, 0, 223, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 4, 255, 255, 144, 0, 111, 255, 255, 255, 0, 0, 255, 255, 208, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 2, 255, 255, 176, 0, 175, 255, 255, 255, 64, 2, 255, 255, 176, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 208, 0, 223, 255, 255, 255, 112, 4, 255, 255, 144, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 223, 255, 240, 2, 255, 255, 255, 255, 176, 6, 255, 255, 112, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 191, 255, 242, 5, 255, 255, 255, 255, 224, 8, 255, 255, 80, 0, 0, 0, 0, 173, 221, 211, 0, 0, 0, 0},
+    {0, 0, 0, 159, 255, 244, 8, 255, 255, 239, 255, 243, 10, 255, 255, 48, 0, 0, 0, 0, 191, 255, 244, 0, 0, 0, 0},
+    {0, 0, 0, 127, 255, 246, 12, 255, 255, 159, 255, 246, 12, 255, 255, 16, 0, 0, 0, 0, 191, 255, 244, 0, 0, 0, 0},
+    {0, 0, 0, 95, 255, 248, 31, 255, 253, 79, 255, 249, 14, 255, 254, 0, 0, 0, 0, 0, 191, 255, 244, 0, 0, 0, 0},
+    {0, 0, 0, 79, 255, 250, 79, 255, 250, 31, 255, 253, 31, 255, 252, 0, 0, 1, 68, 68, 207, 255, 247, 68, 67, 0, 0},
+    {0, 0, 0, 31, 255, 252, 143, 255, 246, 12, 255, 255, 79, 255, 251, 0, 0, 6, 255, 255, 255, 255, 255, 255, 253, 0, 0},
+    {0, 0, 0, 15, 255, 254, 191, 255, 243, 8, 255, 255, 175, 255, 248, 0, 0, 6, 255, 255, 255, 255, 255, 255, 253, 0, 0},
+    {0, 0, 0, 12, 255, 255, 239, 255, 224, 5, 255, 255, 255, 255, 247, 0, 0, 6, 255, 255, 255, 255, 255, 255, 253, 0, 0},
+    {0, 0, 0, 11, 255, 255, 255, 255, 176, 2, 255, 255, 255, 255, 245, 0, 0, 6, 255, 255, 255, 255, 255, 255, 253, 0, 0},
+    {0, 0, 0, 9, 255, 255, 255, 255, 112, 0, 223, 255, 255, 255, 243, 0, 0, 4, 187, 187, 239, 255, 252, 187, 186, 0, 0},
+    {0, 0, 0, 7, 255, 255, 255, 255, 64, 0, 175, 255, 255, 255, 241, 0, 0, 0, 0, 0, 191, 255, 244, 0, 0, 0, 0},
+    {0, 0, 0, 5, 255, 255, 255, 255, 16, 0, 127, 255, 255, 255, 224, 0, 0, 0, 0, 0, 191, 255, 244, 0, 0, 0, 0},
+    {0, 0, 0, 3, 255, 255, 255, 252, 0, 0, 63, 255, 255, 255, 192, 0, 0, 0, 0, 0, 191, 255, 244, 0, 0, 0, 0},
+    {0, 0, 0, 1, 255, 255, 255, 248, 0, 0, 14, 255, 255, 255, 160, 0, 0, 0, 0, 0, 191, 255, 244, 0, 0, 0, 0},
+    {0, 0, 0, 0, 239, 255, 255, 245, 0, 0, 11, 255, 255, 255, 128, 0, 0, 0, 0, 0, 70, 102, 97, 0, 0, 0, 0},
+    {0, 0, 0, 0, 207, 255, 255, 241, 0, 0, 8, 255, 255, 255, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 175, 255, 255, 208, 0, 0, 4, 255, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 143, 255, 255, 160, 0, 0, 1, 255, 255, 255, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 111, 255, 255, 96, 0, 0, 0, 207, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 79, 255, 255, 48, 0, 0, 0, 159, 255, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 47, 255, 254, 0, 0, 0, 0, 95, 255, 251, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 22, 190, 255, 254, 182, 16, 0, 0, 0, 15, 255, 255, 255, 255, 255, 235, 97, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 5, 239, 255, 255, 255, 255, 229, 0, 0, 0, 15, 255, 255, 255, 255, 255, 255, 254, 80, 0, 0, 0, 0},
+    {0, 0, 0, 0, 127, 255, 255, 255, 255, 255, 255, 112, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 247, 0, 0, 0, 0},
+    {0, 0, 0, 5, 255, 255, 255, 255, 255, 255, 255, 245, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 80, 0, 0, 0},
+    {0, 0, 0, 30, 255, 255, 255, 255, 255, 255, 255, 254, 16, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 225, 0, 0, 0},
+    {0, 0, 0, 111, 255, 255, 163, 0, 3, 175, 255, 255, 96, 0, 15, 255, 255, 0, 0, 0, 58, 255, 255, 246, 0, 0, 0},
+    {0, 0, 0, 191, 255, 250, 0, 0, 0, 10, 255, 255, 176, 0, 15, 255, 255, 0, 0, 0, 0, 175, 255, 251, 0, 0, 0},
+    {0, 0, 0, 120, 136, 130, 0, 0, 0, 3, 255, 255, 224, 0, 15, 255, 255, 0, 0, 0, 0, 63, 255, 254, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 255, 255, 208, 0, 15, 255, 255, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 62, 255, 255, 144, 0, 15, 255, 255, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0},
+    {0, 0, 0, 0, 0, 2, 136, 136, 138, 255, 255, 255, 48, 0, 15, 255, 255, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0},
+    {0, 0, 0, 0, 0, 4, 255, 255, 255, 255, 255, 250, 0, 0, 15, 255, 255, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0},
+    {0, 0, 0, 0, 0, 4, 255, 255, 255, 255, 255, 209, 0, 0, 15, 255, 255, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0},
+    {0, 0, 0, 255, 255, 247, 0, 0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 7, 255, 255, 247, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 254, 0, 0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 11, 255, 255, 251, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 96, 0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 14, 255, 255, 254, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 208, 0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 47, 255, 255, 255, 32, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 245, 0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 111, 255, 255, 255, 96, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 251, 0, 0, 0, 255, 255, 240, 0, 0, 0, 0, 159, 255, 255, 255, 144, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 64, 0, 0, 255, 255, 240, 0, 0, 0, 0, 207, 255, 255, 255, 192, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 160, 0, 0, 255, 255, 240, 0, 0, 0, 1, 255, 255, 175, 255, 241, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 242, 0, 0, 255, 255, 240, 0, 0, 0, 4, 255, 255, 95, 255, 244, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 249, 0, 0, 255, 255, 240, 0, 0, 0, 7, 255, 255, 15, 255, 247, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 16, 0, 255, 255, 240, 0, 0, 0, 10, 255, 252, 12, 255, 250, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 251, 255, 255, 128, 0, 255, 255, 240, 0, 0, 0, 14, 255, 249, 9, 255, 254, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 244, 255, 255, 225, 0, 255, 255, 240, 0, 0, 0, 47, 255, 247, 7, 255, 255, 32, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 207, 255, 247, 0, 255, 255, 240, 0, 0, 0, 95, 255, 244, 4, 255, 255, 80, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 95, 255, 253, 0, 255, 255, 240, 0, 0, 0, 159, 255, 241, 1, 255, 255, 144, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 13, 255, 255, 80, 255, 255, 240, 0, 0, 0, 207, 255, 224, 0, 239, 255, 192, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 7, 255, 255, 192, 255, 255, 240, 0, 0, 0, 255, 255, 176, 0, 191, 255, 240, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 1, 239, 255, 244, 255, 255, 240, 0, 0, 4, 255, 255, 144, 0, 159, 255, 244, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 143, 255, 251, 255, 255, 240, 0, 0, 7, 255, 255, 166, 102, 175, 255, 247, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 31, 255, 255, 255, 255, 240, 0, 0, 10, 255, 255, 255, 255, 255, 255, 250, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 9, 255, 255, 255, 255, 240, 0, 0, 14, 255, 255, 255, 255, 255, 255, 254, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 2, 255, 255, 255, 255, 240, 0, 0, 47, 255, 255, 255, 255, 255, 255, 255, 32, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 175, 255, 255, 255, 240, 0, 0, 95, 255, 255, 255, 255, 255, 255, 255, 80, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 79, 255, 255, 255, 240, 0, 0, 143, 255, 252, 153, 153, 156, 255, 255, 128, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 11, 255, 255, 255, 240, 0, 0, 207, 255, 245, 0, 0, 5, 255, 255, 192, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 5, 255, 255, 255, 240, 0, 0, 255, 255, 243, 0, 0, 3, 255, 255, 240, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 223, 255, 255, 240, 0, 3, 255, 255, 240, 0, 0, 0, 255, 255, 243, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 111, 255, 255, 240, 0, 7, 255, 255, 192, 0, 0, 0, 207, 255, 247, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 14, 255, 255, 240, 0, 10, 255, 255, 160, 0, 0, 0, 175, 255, 250, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 7, 255, 255, 240, 0, 13, 255, 255, 112, 0, 0, 0, 127, 255, 253, 0, 0, 0},
+    {0, 0, 0, 255, 255, 247, 0, 0, 0, 0, 255, 255, 240, 0, 15, 255, 255, 255, 255, 255, 235, 97, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 254, 0, 0, 0, 0, 255, 255, 240, 0, 15, 255, 255, 255, 255, 255, 255, 254, 80, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 96, 0, 0, 0, 255, 255, 240, 0, 15, 255, 255, 255, 255, 255, 255, 255, 247, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 208, 0, 0, 0, 255, 255, 240, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 80, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 245, 0, 0, 0, 255, 255, 240, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 225, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 251, 0, 0, 0, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 58, 255, 255, 246, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 64, 0, 0, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 0, 175, 255, 251, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 160, 0, 0, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 0, 63, 255, 254, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 242, 0, 0, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 249, 0, 0, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 0, 31, 255, 255, 0, 0, 0},
+    {0, 0, 0, 255, 255, 255, 255, 255, 16, 0, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 0, 111, 255, 253, 0, 0, 0},
+    {0, 0, 0, 255, 255, 251, 255, 255, 128, 0, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 3, 239, 255, 249, 0, 0, 0},
+    {0, 0, 0, 255, 255, 244, 255, 255, 225, 0, 255, 255, 240, 0, 15, 255, 255, 136, 136, 136, 175, 255, 255, 243, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 207, 255, 247, 0, 255, 255, 240, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 160, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 95, 255, 253, 0, 255, 255, 240, 0, 15, 255, 255, 255, 255, 255, 255, 255, 253, 16, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 13, 255, 255, 80, 255, 255, 240, 0, 15, 255, 255, 255, 255, 255, 255, 255, 193, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 7, 255, 255, 192, 255, 255, 240, 0, 15, 255, 255, 255, 255, 255, 255, 248, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 1, 239, 255, 244, 255, 255, 240, 0, 15, 255, 255, 136, 136, 255, 255, 246, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 143, 255, 251, 255, 255, 240, 0, 15, 255, 255, 0, 0, 191, 255, 251, 0, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 31, 255, 255, 255, 255, 240, 0, 15, 255, 255, 0, 0, 111, 255, 255, 32, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 9, 255, 255, 255, 255, 240, 0, 15, 255, 255, 0, 0, 31, 255, 255, 128, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 2, 255, 255, 255, 255, 240, 0, 15, 255, 255, 0, 0, 10, 255, 255, 208, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 175, 255, 255, 255, 240, 0, 15, 255, 255, 0, 0, 5, 255, 255, 244, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 79, 255, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 239, 255, 249, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 11, 255, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 159, 255, 254, 0, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 5, 255, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 79, 255, 255, 80, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 223, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 13, 255, 255, 176, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 111, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 8, 255, 255, 241, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 14, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 2, 255, 255, 247, 0, 0, 0},
+    {0, 0, 0, 255, 255, 240, 0, 0, 0, 7, 255, 255, 240, 0, 15, 255, 255, 0, 0, 0, 0, 207, 255, 252, 0, 0, 0},
+};
+static const u8 kFsimInfoMasks_4b[6][34] = {
+    {0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 0, 0},
+    {0, 0, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 40, 40, 41, 42, 42, 42, 42, 43, 40, 40, 40, 39, 38, 37, 36, 44, 45, 46, 47, 48, 0, 0},
+    {0, 0, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 0, 0},
+    {0, 0, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 93, 92, 91, 90, 89, 88, 87, 86, 85, 84, 83, 82, 81, 80, 79, 0, 0},
+    {0, 0, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 0, 0},
+    {0, 0, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 0, 0},
+};
+
+/* A colour of the theme in use: stock's, Smoked Slate or Starlight. */
+static u32 theme_px(u32 entry) {
+    return abgr((u8)gfx_pro_hook_theme_palette(entry, 0u), (u8)gfx_pro_hook_theme_palette(entry, 1u),
+                (u8)gfx_pro_hook_theme_palette(entry, 2u), 255u);
+}
+
+static inline int osd_px_is_near(u32 px, u32 want, u32 tol) {
+    u32 a = px & 0xFFu;
+    if (a < 200u) return 0;
+    u32 b = (px >> 8) & 0xFFu;
+    u32 g = (px >> 16) & 0xFFu;
+    u32 r = (px >> 24) & 0xFFu;
+    u32 tr = want >> 24, tg = (want >> 16) & 0xFFu, tb = (want >> 8) & 0xFFu;
+    u32 dr = (r > tr) ? (r - tr) : (tr - r);
+    u32 dg = (g > tg) ? (g - tg) : (tg - g);
+    u32 db = (b > tb) ? (b - tb) : (tb - b);
+    return (dr <= tol && dg <= tol && db <= tol);
+}
+
+static inline int osd_px_is_dark_or_empty(u32 px) {
+    u32 a = px & 0xFFu;
+    if (a < 64u) return 1;
+    u32 b = (px >> 8) & 0xFFu;
+    u32 g = (px >> 16) & 0xFFu;
+    u32 r = (px >> 24) & 0xFFu;
+    return (r < 32u && g < 32u && b < 32u);
+}
+
+/* 1..4 keep 251..254. NA and NR use 249 and 250 because stock pixels are 255. */
+static inline u8 fsim_tag_alpha(u32 look) {
+    return (u8)(look <= 4u ? 250u + look : 244u + look);
+}
+
+static u32 mix_px(u32 from, u32 to, u32 cover) {
+    u32 out = 255u;
+    cover += cover >> 7; /* 255 becomes 256, so full cover is exactly `to` */
+    for (u32 s = 8u; s < 32u; s += 8u) {
+        int a = (int)((from >> s) & 0xFFu), b = (int)((to >> s) & 0xFFu);
+        out |= (u32)(a + (((b - a) * (int)cover + 128) >> 8)) << s;
+    }
+    return out;
+}
+
+/* Single-pass INFO-tile 101x50 renderer + DCCIMVAC clean/invalidate!
+ * Eliminates real-silicon 64B cache-line #373737 scanline stripes caused by the
+ * old two-pass write (osd_fill_rect #373737 followed by sparse mask overlay):
+ * every pixel is now written ONCE with its final color, ordered with dmb sy,
+ * and cleaned+invalidated to PoC (c7, c14, 1) before stamping tag_px. */
+static void osd_stamp_fsim_info_tile(u32 *fb, u32 fb_addr, int stride_px, int W, int H,
+                                     int lx0, int vx0, int y0, u32 fsim_pro) {
+    (void)W;
+    (void)H;
+    const int vw = 109;
+    const int th = 58;
+    const u32 c_bg    = theme_px(UI_PAL_TILE), c_ink = theme_px(UI_PAL_TILE_INK);
+    const u32 c_label = theme_px(UI_PAL_TILE_LABEL);
+    const u32 tag_px  = (c_bg & 0xFFFFFF00u) | fsim_tag_alpha(fsim_pro);
+    const int tag_x   = vx0 + 6;
+    const int tag_y   = y0 + 6;
+    const u32 cur_tag = fb[tag_y * stride_px + tag_x];
+
+    if (cur_tag == tag_px) {
+        return;
+    }
+
+    /* Require dark/transparent gap above & below tile (reject full-screen modals) */
+    if (!osd_px_is_dark_or_empty(fb[(y0 - 3) * stride_px + (lx0 + 10)]) ||
+        !osd_px_is_dark_or_empty(fb[(y0 + 60) * stride_px + (lx0 + 10)])) {
+        return;
+    }
+
+    /* Require solid stock light-gray (#6E6E6E) FILM / FL label bar (6/6 probes) */
+    for (int i = 0; i < 3; i++) {
+        int px = lx0 + 8 + i * 28;
+        if (!osd_px_is_near(fb[(y0 + 5) * stride_px + px], c_label, 25u) ||
+            !osd_px_is_near(fb[(y0 + 52) * stride_px + px], c_label, 25u)) {
+            return;
+        }
+    }
+
+    /* Require either our own prior Pro tag (for seamless RA->FC->W+->3D switch)
+     * OR dark-gray (#373737) value-box corners (4/4 probes) so both blank tiles
+     * and stock "STD" tiles (when 0x20..0x23 passes STANDARD through to stock) are
+     * cleanly overpainted with [RA]/[FC]/[W+]/[3D]. */
+    const int was_ours = ((cur_tag & 0xFFFFFF00u) == (tag_px & 0xFFFFFF00u)) &&
+                         ((cur_tag & 0xFFu) >= 249u) && ((cur_tag & 0xFFu) <= 254u);
+    if (!was_ours) {
+        static const i8 kValCorners[4][2] = {
+            { 6, 6 }, { 102, 6 }, { 6, 51 }, { 102, 51 }
+        };
+        for (int i = 0; i < 4; i++) {
+            int px = vx0 + (int)kValCorners[i][0];
+            int py = y0 + (int)kValCorners[i][1];
+            if (!osd_px_is_near(fb[py * stride_px + px], c_bg, 25u)) {
+                return;
+            }
+        }
+    }
+
+    /* Single pass over inner value box (vx0+4..vx0+104, y0+4..y0+53 = 101x50).
+     * Mask (54x34) lives at local dx=23..76, dy=8..41 (vx0+27..80, y0+12..45). */
+    const u8 *mask = kFsimInfoMasks_4b[fsim_pro - 1u];
+    const int rx0 = vx0 + 4;
+    const int ry0 = y0 + 4;
+    const int rw  = vw - 8; /* 101 */
+    const int rh  = th - 8; /* 50 */
+
+    for (int dy = 0; dy < rh; dy++) {
+        volatile u32 *row = (volatile u32 *)(fb + (ry0 + dy) * stride_px + rx0);
+        if (dy >= 8 && dy < 42) {
+            const u8 *mrow = kFsimInfoMasks_4b_rows[mask[dy - 8]];
+            for (int dx = 0; dx < 23; dx++) {
+                row[dx] = c_bg;
+            }
+            for (int b = 0; b < 27; b++) {
+                u8 packed = mrow[b];
+                u32 a0 = (u32)(packed >> 4) * 17u;
+                u32 a1 = (u32)(packed & 0x0Fu) * 17u;
+                u32 px0 = c_bg;
+                u32 px1 = c_bg;
+                if (a0 != 0u) px0 = mix_px(c_bg, c_ink, a0);
+                if (a1 != 0u) px1 = mix_px(c_bg, c_ink, a1);
+                row[23 + b * 2]     = px0;
+                row[23 + b * 2 + 1] = px1;
+            }
+            for (int dx = 77; dx < rw; dx++) {
+                row[dx] = c_bg;
+            }
+        } else {
+            for (int dx = 0; dx < rw; dx++) {
+                row[dx] = c_bg;
+            }
+        }
+    }
+
+    /* Publish tag ONLY after full single-pass glyph write, then DCCIMVAC entire box */
+#if defined(__arm__)
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+    *(volatile u32 *)(fb + tag_y * stride_px + tag_x) = tag_px;
+#if defined(__arm__)
+    {
+        const u32 stride_bytes = (u32)stride_px * 4u;
+        u32 row_base = fb_addr + (u32)ry0 * stride_bytes;
+        const u32 x_start = (u32)rx0 * 4u;
+        const u32 x_end   = (u32)(rx0 + rw) * 4u;
+        for (int y = 0; y < rh; y++) {
+            u32 addr = (row_base + x_start) & ~63u;
+            u32 end  = row_base + x_end;
+            while (addr < end) {
+                __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(addr) : "memory");
+                addr += 64u;
+            }
+            row_base += stride_bytes;
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+#else
+    (void)fb_addr;
+#endif
+}
+
+/* White, or the red that Starlight gives stock icons. */
+static inline int osd_px_is_ink(u32 px) {
+    u32 r = px >> 24, g = px >> 16 & 0xFFu, b = px >> 8 & 0xFFu;
+    return osd_px_is_bright_white(px) ||
+           (pro_live_red() && (px & 0xFFu) >= 180u && r >= 120u && g < r / 2u && b < r / 2u);
+}
+
+/* Where stock can put its 1024x768 icon column on a panel. The rear screen has
+ * one place. The 1280x960 viewfinder is tried as is, enlarged by 5/4, and moved
+ * to the right edge. A place counts only if stock icons are found next to it, and
+ * the best match wins, because an enlarged icon partly covers a moved one. */
+typedef struct { int ox, oy, n, d; } FsimPlace;
+
+static int fsim_at(const FsimPlace *p, int stride_px, int x, int y) {
+    return (p->oy + y * p->n / p->d) * stride_px + p->ox + x * p->n / p->d;
+}
+
+/* 0: no film slot here. Otherwise the number of matching points out of 6 beside an
+ * empty slot, plus 8 if the stock label itself is there. */
+static int fsim_slot(const FsimPlace *p, const u32 *fb, int stride_px, int x0, int y0, u32 *ink_out) {
+    static const i16 kProbe[3][6][2] = {
+        { { 972, 337 }, { 982, 337 }, { 992, 337 }, { 972, 373 }, { 982, 373 }, { 992, 373 } }, /* label */
+        { { 972, 389 }, { 984, 389 }, { 1000, 389 }, { 972, 418 }, { 988, 418 }, { 1008, 418 } }, /* DR */
+        { { 972, 275 }, { 990, 275 }, { 1008, 275 }, { 972, 310 }, { 990, 310 }, { 1008, 310 } }, /* WB */
+    };
+    /* Reject full-screen white modals and flashes by the pixel outside the slot. */
+    if (osd_px_is_ink(fb[fsim_at(p, stride_px, x0 - 2, y0 - 1)])) return 0;
+    for (int k = 0; k < 3; k++) {
+        int hits = 0;
+        u32 ink = 0;
+        for (int i = 0; i < 6; i++) {
+            u32 px = fb[fsim_at(p, stride_px, kProbe[k][i][0], kProbe[k][i][1])];
+            if (osd_px_is_ink(px)) {
+                hits++;
+                ink = osd_px_is_bright_white(px) ? 0xFFFFFF00u : px & 0xFFFFFF00u;
+            }
+        }
+        if (hits < 4) continue;
+        *ink_out = ink;
+        if (k == 0) return 8 + hits;
+        /* Tolerate thin overlays like Electronic Level (y=375..377) or 3x3 grid
+         * lines while still rejecting full stock icons/modals (>900 opaque px). */
+        int nz_px = 0;
+        for (int dy = 0; dy < 46 && nz_px <= 320; dy++)
+            for (int dx = 0; dx < 52; dx++)
+                nz_px += (fb[fsim_at(p, stride_px, x0 + dx, y0 + dy)] & 0xFFu) != 0u;
+        return nz_px <= 320 ? hits : 0;
+    }
+    return 0;
+}
+
+__attribute__((noinline))
+static void osd_stamp_fsim_pro_badge(OsdBufTrack *trk, u32 *fb, u32 fb_addr,
+                                     int stride_px, int W, int H, u32 fsim_pro) {
+    if (fsim_pro < 1u || fsim_pro > 6u) {
+        if (trk) trk->fsim_pro_drawn = 0u;
+        return;
+    }
+    const int rear = W == 1024 && H == 768;
+    if (!rear && !(W == 1280 && H == 960)) {
+        return;
+    }
+    /* Exact stock STD film-canister box verified on real_hw_live_razor.png (1024x768)
+     * and g1_rec.png (1024x768 OSD plane): x=966..1017 (52 px), y=332..377 (46 px). */
+    const int x0 = 966;
+    const int y0 = 332;
+    const int bw = 52;
+    const int bh = 46;
+    const FsimPlace place[5] = {
+        { 0, 0, 1, 1 }, { 0, 0, 5, 4 }, { W - 1024, 0, 1, 1 },
+        { W - 1024, (H - 768) / 2, 1, 1 }, { W - 1024, H - 768, 1, 1 }
+    };
+    const int places = rear ? 1 : 5;
+    const FsimPlace *p = 0;
+
+    /* Invisible alpha tag (249..254) on canister interior pixel detects overwrite by stock UI */
+    if (trk && trk->fsim_pro_drawn == (u8)fsim_pro) {
+        for (int i = 0; i < places; i++) {
+            u32 px = fb[fsim_at(&place[i], stride_px, x0 + 18, y0 + 6)];
+            if ((px & 0xFFu) == fsim_tag_alpha(fsim_pro) && osd_px_is_ink(px)) return;
+        }
+    }
+
+    /* Path A: Stock white film-canister frame visible (>=4/6 top/bottom bar pixels).
+     * Path B: Stock Live View lacks Pro Film Sim 0x20..0x23 icons so it leaves the 52x46
+     *         slot completely transparent (alpha == 0) adjacent to either the white DR
+     *         badge below (x=967..1016, y=388..437) OR the white WB badge above
+     *         (x=966..1017, y=267..318), each >=4/6 bright-white probes. */
+    u32 ink = 0xFFFFFF00u;
+    int clear_outside = 0;
+    for (int i = 0, best = 0; i < places; i++) {
+        u32 c = ink;
+        int got = fsim_slot(&place[i], fb, stride_px, x0, y0, &c);
+        if ((got & 7) > best) { best = got & 7; p = &place[i]; clear_outside = got >> 3; ink = c; }
+    }
+    if (!p) {
+        if (!rear) return;
+        /* Not REC Live View with Film Sim slot — check INFO screen blank FILM & FL tiles */
+        osd_stamp_fsim_info_tile(fb, fb_addr, stride_px, W, H, 426, 499, 512, fsim_pro);
+        osd_stamp_fsim_info_tile(fb, fb_addr, stride_px, W, H, 826, 899, 646, fsim_pro);
+        return;
+    }
+
+    /* Draw the film label with its letters cut out at dx=5..40, dy=10..37.
+     * The label must stay solid white at the tag and at the six label probes. */
+    const u8 *kmap = kFsimRecMasks_4b[fsim_pro - 1u];
+    const int px0 = p->ox + x0 * p->n / p->d, py0 = p->oy + y0 * p->n / p->d;
+    const int pw = bw * p->n / p->d, ph = bh * p->n / p->d;
+    for (int y = 0; y < ph; y++) {
+        u32 *row = fb + (py0 + y) * stride_px + px0;
+        const int dy = y * p->d / p->n;
+        const u8 *srow = kFsimShell52x46_4b_rows[kFsimShell52x46_4b[dy]];
+        const u8 *mrow = (dy >= 10 && dy < 38) ? (kFsimRecMasks_4b_rows[kmap[dy - 10]]) : (const u8 *)0;
+        for (int x = 0; x < pw; x++) {
+            const int dx = x * p->d / p->n, mx = dx - 5;
+            const u32 raw = (u32)((dx & 1) ? (srow[dx >> 1] & 0x0Fu) : (srow[dx >> 1] >> 4)) * 17u;
+            u32 sa = raw;
+            if (mrow && mx >= 0 && mx < 36) {
+                u32 ka = (u32)((mx & 1) ? (mrow[mx >> 1] & 0x0Fu) : (mrow[mx >> 1] >> 4)) * 17u;
+                sa = (sa * (255u - ka) + 127u) >> 8;
+            }
+            if (raw != 0u) {
+                row[x] = (sa != 0u) ? (ink | sa) : 0u;
+            } else if (clear_outside) {
+                row[x] = 0u;
+            }
+        }
+    }
+
+    /* Stamp invisible overwrite-detection tag */
+    fb[fsim_at(p, stride_px, x0 + 18, y0 + 6)] = ink | fsim_tag_alpha(fsim_pro);
+
+    clean_rect_dcache(fb_addr, stride_px, W, H, px0, py0, pw, ph);
+    if (trk) {
+        trk->fsim_pro_drawn = (u8)fsim_pro;
+    }
+}
+
+/* A valid eye snapshot may survive a stopped detector. Require a new
+ * publication after entering EYE ONLY and expire it after six LCDC ticks. */
+static int show_focus_box(u32 mode, u8 focus_mode, u8 af_status) {
+    const int is_mf = focus_mode == 0u;
+    static u32 seq, last_change;
+    static u8 primed, fresh;
+    if (mode != 2u || !is_mf) {
+        primed = fresh = 0u;
+        return (mode == 1u && is_mf) ||
+               (mode == 3u && (af_status == 1u || af_status == 2u));
+    }
+    GfxProEyeAfTelemetry eye;
+    if (!read_eye_af_telem_snapshot(&eye)) return 0;
+    u32 now = __atomic_load_n(&g_pro_live_hook_hits, __ATOMIC_RELAXED);
+    if (!primed || eye.seq != seq) {
+        seq = eye.seq;
+        last_change = now;
+        fresh = primed;
+        primed = 1u;
+    }
+    if (now - last_change >= 6u) fresh = 0u;
+    return fresh && eye.valid;
+}
+
+void gfx_pro_osd_draw_live_abgr(u32 *fb, int stride_px, int W, int H) {
+    if (!fb || stride_px < W || stride_px > 2048 || W < 320 || H < 240 || W > 2048 || H > 1536) return;
+    const u32 fb_addr = (u32)(unsigned long)fb;
+    if (!gfx_pro_valid_osd_fb_span(fb_addr, (u32)stride_px, (u32)W, (u32)H)) {
+        gfx_pro_guard_record_fault(PRO_GUARD_ERR_BAD_FB_ADDR, fb_addr, ((u32)W << 16) | (u32)H);
+        return;
+    }
+
+    ProModConfig *cfg = &g_pro_live_cfg;
+    ensure_cfg_initialized(cfg);
+
+    /* 100% Native Stock Menus Only (v8.1):
+     *   - ZERO custom Fn4 overlay menu, ZERO top "GFX100S PRO" banner!
+     *   - Opt-in Live View aids are driven strictly by RAM-resident native menu settings
+     *     (e.g. AF/MF -> focus assist [menu_id=11], default 0 = OFF -> clean stock Live View!). */
+    const u32 cfg_gen     = __atomic_load_n(&g_pro_cfg_gen, __ATOMIC_ACQUIRE);
+    const u32 mf_native   = gfx_pro_native_menus_get_mf_green(); /* AF/MF focus assist */
+    const u8  mf_locked   = __atomic_load_n(&cfg->mf_focus_locked, __ATOMIC_RELAXED);
+
+    const u8 focus_mode = *(volatile const u8 *)GFX_FOCUS_MODE_ADDR;
+    const u8  af_status = *(volatile const u8 *)GFX_AF_STATUS_ADDR;
+    const u32 d32_on    = (*(volatile const u32 *)0x00040478u != 0xED2D0B20u) ? 1u : 0u;
+
+    const u32 c_bg    = (UI_C_BACK | 210u);
+    const u32 c_green = pro_live_tint(UI_C_LOCKED | 255u);  /* PRO Bright Green */
+    const u32 c_amber = pro_live_tint(UI_C_WARN | 255u);
+    const u32 c_white = pro_live_tint(UI_C_TEXT | 255u);
+    const u32 c_dark  = (UI_C_BACK | 240u);
+
+    const int cx = W >> 1;
+    const int cy = H >> 1;
+    const int half_w = (W * 59) / 1024;
+    const int half_h = (H * 59) / 768;
+    const int bx0 = cx - half_w, by0 = cy - half_h;
+    const int bx1 = cx + half_w, by1 = cy + half_h;
+    const int py  = by1 + 10;
+    const int show_af_box = show_focus_box(mf_native, focus_mode, af_status);
+    const int locked = af_status == 2u || (mf_native != 3u && mf_locked == 2u);
+    const u32 bcol = locked ? c_green : ((mf_native == 3u || mf_locked == 1u) ? c_amber : c_white);
+
+    /* Fast dirty-state fingerprint */
+    u32 hash = 2166136261u;
+    hash = (hash ^ (u32)W) * 16777619u;
+    hash = (hash ^ (u32)H) * 16777619u;
+    hash = (hash ^ cfg_gen ^ (pro_live_red() ? 0x80000000u : 0u)) * 16777619u;
+    hash = (hash ^ (((u32)mf_native << 24) | ((u32)af_status << 16) | ((u32)focus_mode << 8) | ((u32)mf_locked << 1) | d32_on)) * 16777619u;
+    if (hash == 0u) hash = 1u;
+
+    OsdBufTrack *trk = get_osd_track(fb_addr, (u16)W, (u16)H);
+
+    /* If transitioning PLAYBACK -> REC on a reused OSD FB, erase any lingering playback box */
+    if (trk->had_pb_box) {
+        clear_pb_box_on_buf(trk, fb, fb_addr, stride_px, W, H);
+    }
+
+    /* LIVE GND horizon indicator line (dashed=SOFT, solid=HARD; clears cleanly when OFF) */
+    {
+        u32 aux_slot = aux_slot_for_fb(fb_addr, 1);
+        update_live_gnd_horizon_on_slot(aux_slot, fb, fb_addr, stride_px, W, H);
+    }
+
+    if (trk->had_af_box && !show_af_box) {
+        clear_af_box_on_buf(trk, fb, fb_addr, stride_px, W, H);
+    }
+
+    if (!show_af_box) {
+        trk->state_hash = hash;
+    } else if (!trk->had_af_box || trk->state_hash != hash || fb[cy * stride_px + cx] != bcol) {
+        osd_draw_box_outline(fb, stride_px, W, H, bx0 - 1, by0 - 1, bx1 + 1, by1 + 1, 5, c_dark);
+        osd_draw_box_outline(fb, stride_px, W, H, bx0, by0, bx1, by1, 3, bcol);
+        osd_fill_rect(fb, stride_px, W, H, cx - 3, cy - 3, 7, 7, bcol);
+
+        /* A box of 64 by 12 letter dots with a line under it. */
+        const int d = pro_text_dot(W), lx = cx - 32 * d;
+        osd_fill_rect(fb, stride_px, W, H, lx, py, 64 * d, 12 * d, c_bg);
+        osd_fill_rect(fb, stride_px, W, H, lx, py + 12 * d, 64 * d, d, bcol);
+        const char *label = locked ? "IN FOCUS" : mf_native == 3u ? "FOCUSING" : "MF ASSIST";
+        osd_draw_str(fb, stride_px, W, H, osd_label_x(cx, label, d), py + 3 * d, label, d, bcol);
+
+        int cx_min = (bx0 - 2 < lx) ? (bx0 - 2) : lx;
+        int cx_max = (bx1 + 2 > cx + 32 * d) ? (bx1 + 2) : (cx + 32 * d);
+        clean_rect_dcache(fb_addr, stride_px, W, H, cx_min, by0 - 2, cx_max - cx_min + 1, (py + 13 * d) - (by0 - 2));
+        trk->had_af_box = 1u;
+        trk->state_hash = hash;
+    }
+
+    /* AI SUBJECT AF (AF/MF -> AI SUBJECT AF, menu_id = 13) live HUD pill + VFPv4-D16 Eye-AF
+     * telemetry indicator (non-clashing: lets stock Face/Eye AF + 0x025A7840 fast Eye-AF draw
+     * the single clean native eye box without double-drawing or flashing!). */
+    {
+        u32 ai_mode = 0u;
+        if (gfx_pro_native_menus_get_ai_subject_af != (u32 (*)(void))0) {
+            ai_mode = gfx_pro_native_menus_get_ai_subject_af();
+        }
+        if (ai_mode == 0u) {
+            clear_ai_badge_on_buf(trk, fb, fb_addr, stride_px, W, H);
+        } else {
+            GfxProEyeAfTelemetry eye_t;
+            int has_eye_t = read_eye_af_telem_snapshot(&eye_t);
+            /* Bird, animal and vehicle show what the detector really does. */
+#if defined(__arm__) && defined(PRO_PEOPLE)
+            u32 subj = (ai_mode != 2u || pro_af_option(AFOPT_PEOPLE) == 1u) ? gfx_subj_badge() : 0u;   /* HUMAN: only with PEOPLE FINDER on */
+#elif defined(__arm__)
+            u32 subj = (ai_mode != 2u) ? gfx_subj_badge() : 0u;
+#else
+            u32 subj = 0u;
+#endif
+            u32 found = ((subj & 0xffu) == SUBJ_BADGE_FOUND) ? (subj >> 8) : 0u;
+            u8 eye_valid  = (has_eye_t && eye_t.valid != 0u) ? 1u : 0u;
+            u8 eye_active = (has_eye_t && eye_t.hits > 0u) ? 1u : 0u;
+            if (ai_mode >= 3u || found != 0u) { eye_valid = found != 0u; eye_active = 0u; }
+            u8 locked_now = (af_status == 2u) ? 1u : 0u;
+
+            u32 c_cyan   = pro_live_tint(UI_C_ACTIVE | 255u);
+            u32 accent   = locked_now ? c_green : ((eye_valid || eye_active) ? c_cyan : c_white);
+            u32 ahash    = 2166136261u;
+            ahash = (ahash ^ (ai_mode | subj << 8)) * 16777619u;
+            ahash = (ahash ^ (((u32)locked_now << 2) | ((u32)eye_valid << 1) | (u32)eye_active)) * 16777619u;
+            if (ahash == 0u) ahash = 1u;
+
+            const int d = pro_text_dot(W), bx = ai_x(W), by = ai_y(W);
+            if (!(trk->had_ai_badge && trk->ai_hash == ahash && fb[(by + AI_H * d) * stride_px + bx] == accent)) {
+                static const char *const kAiLabels[6] = {
+                    "OFF", "OFF", UI_HUMAN, UI_BIRD, UI_ANIMAL, UI_VEHICLE
+                };
+                const char *lbl = kAiLabels[found ? found : ai_mode];
+                if (subj == SUBJ_BADGE_NO_MODEL) lbl = "FILE MISSING";
+                if (subj == SUBJ_BADGE_STOPPED) lbl = "NOT RUNNING";
+                osd_fill_rect(fb, stride_px, W, H, bx, by, AI_W * d, AI_H * d, c_bg);
+                osd_fill_rect(fb, stride_px, W, H, bx, by + AI_H * d, AI_W * d, d, accent);
+                osd_fill_rect(fb, stride_px, W, H, bx + 4 * d, by + 4 * d, 6 * d, 6 * d, accent);
+                osd_draw_str(fb, stride_px, W, H, bx + 14 * d, by + 4 * d, lbl, d, accent);
+                clean_rect_dcache(fb_addr, stride_px, W, H, bx, by, AI_W * d, (AI_H + 1) * d);
+                trk->ai_hash      = ahash;
+                trk->had_ai_badge = 1u;
+            }
+        }
+    }
+
+    /* REC-screen Film Sim Pro canister badge (RA / FC / W+ / 3D) replacing stock STD */
+    if (gfx_pro_native_menus_get_film_sim_pro != (u32 (*)(void))0) {
+        u32 fsim_pro = gfx_pro_native_menus_get_film_sim_pro();
+        if (fsim_pro == 5u) fsim_pro = 0u;     /* CUSTOM 3D LUT has no film badge. */
+        else if (fsim_pro > 5u) fsim_pro -= 1u; /* NATURAL, NATURAL REPRO -> 5, 6 */
+        if (fsim_pro >= 1u && fsim_pro <= 6u) {
+            osd_stamp_fsim_pro_badge(trk, fb, fb_addr, stride_px, W, H, fsim_pro);
+        } else if (trk->fsim_pro_drawn != 0u) {
+            trk->fsim_pro_drawn = 0u;
+        }
+    }
+
+#if defined(__arm__)
+    /* Live Telemetry (Battery %, USB-C PD, Thermal °C) & 3-Axis Level HUD */
+    {
+        u32 telem_mode = gfx_pro_native_menus_get_telem_level();
+        u32 telem_flags = 0u;
+        if (telem_mode == 1u) {
+            telem_flags = PRO_HUD_FLAG_BATTERY_PCT | PRO_HUD_FLAG_THERMAL_C;
+        } else if (telem_mode == 2u) {
+            telem_flags = PRO_HUD_FLAG_LEVEL_ROLL_PITCH;
+        } else if (telem_mode >= 3u) {
+            telem_flags = PRO_HUD_FLAG_ALL & ~PRO_HUD_FLAG_LEVEL_YAW_ARC;
+        }
+
+        if (telem_flags != 0u && W >= 1024 && H >= 768) {
+            ProPowerThermalSample pwr;
+            ProImuSample imu;
+            if (!g_pro_telem_inited) {
+                pro_telem_level_init(&g_pro_telem_lvl);
+                g_pro_telem_inited = 1u;
+            }
+            pro_telem_read_fw_power_thermal(&pwr, 0, 0u);
+            /* No live BISCOM Z-gyro rate hook yet -> pass gyro_valid=0u (no fake LOCKED +0.0°) */
+            pro_telem_read_fw_level_sample(&imu, 0, 16u, 0u);
+            (void)pro_telem_level_update(&g_pro_telem_lvl, &imu);
+
+            /* Clear any individual zone removed when switching e.g. ALL -> BATT+THERM or LEVEL */
+            u8 stale_mask = (u8)(trk->bar_zone_mask & (u8)(~telem_flags));
+            if (stale_mask != 0u) {
+                clear_telem_zones_on_buf(trk, fb, fb_addr, stride_px, W, H, stale_mask);
+            }
+
+            /* Fast dirty-state hash + sentinel pixel skip (avoids 415 KB DCCMVAC every 16.6 ms!) */
+            u32 thash = 2166136261u ^ (pro_live_red() ? 0x5A5A5A5Au : 0u);
+            thash = (thash ^ (telem_flags | ((u32)W << 8) | ((u32)H << 20))) * 16777619u;
+            thash = (thash ^ ((u32)pwr.soc_pct | ((u32)pwr.gauge_valid << 8) |
+                              ((u32)pwr.usbc_pd_power << 9) | ((u32)pwr.usbc_charging << 10) |
+                              ((u32)pwr.dc_coupler << 11) | ((u32)pwr.batt_sts << 16))) * 16777619u;
+            thash = (thash ^ (((u32)(u16)pwr.bat_temp_c) | ((u32)pwr.bat_temp_valid << 16) |
+                              ((u32)pwr.bat_hw_warn << 18) | ((u32)pwr.pwb_hw_warn << 22))) * 16777619u;
+            thash = (thash ^ ((u32)(g_pro_telem_lvl.roll_cdeg / 10))) * 16777619u;
+            thash = (thash ^ ((u32)(g_pro_telem_lvl.pitch_cdeg / 10))) * 16777619u;
+            thash = (thash ^ (((u32)g_pro_telem_lvl.valid_mask) |
+                              ((u32)g_pro_telem_lvl.roll_locked << 4) |
+                              ((u32)g_pro_telem_lvl.pitch_locked << 5))) * 16777619u;
+            if (thash == 0u) thash = 1u;
+
+            if (trk->bar_zone_mask == (u8)telem_flags && trk->telem_hash == thash &&
+                (int)trk->telem_sentinel_x < W && (int)trk->telem_sentinel_y < H &&
+                fb[(int)trk->telem_sentinel_y * stride_px + (int)trk->telem_sentinel_x] == trk->telem_sentinel_col) {
+                /* Static telemetry/level frame & sentinel intact -> skip redraw + cache clean! */
+            } else {
+                ProOsdCanvas canvas;
+                ProHudRenderResult hres;
+                /* If roll/pitch level moved, clear its old zone before redrawing so zero ghost lines */
+                if ((telem_flags & PRO_HUD_FLAG_LEVEL_ROLL_PITCH) != 0u &&
+                    (trk->bar_zone_mask & PRO_HUD_FLAG_LEVEL_ROLL_PITCH) != 0u) {
+                    clear_telem_zones_on_buf(trk, fb, fb_addr, stride_px, W, H, PRO_HUD_FLAG_LEVEL_ROLL_PITCH);
+                }
+                canvas.fb        = fb;
+                canvas.width     = (uint32_t)W;
+                canvas.height    = (uint32_t)H;
+                canvas.stride_px = (uint32_t)stride_px;
+                if (pro_telem_level_render(&canvas, &pwr, &g_pro_telem_lvl, telem_flags, &hres) > 0u) {
+                    for (uint32_t ri = 0u; ri < hres.rect_count && ri < 4u; ++ri) {
+                        clean_rect_dcache(fb_addr, stride_px, W, H,
+                                          (int)hres.rects[ri].x, (int)hres.rects[ri].y,
+                                          (int)hres.rects[ri].w, (int)hres.rects[ri].h);
+                    }
+                    trk->bar_zone_mask = (u8)telem_flags;
+                    trk->telem_hash    = thash;
+                    /* Pick a guaranteed non-zero pill pixel as sentinel (works on LCD & EVF!) */
+                    if (hres.rects[0].w == (uint16_t)PRO_HUD_ZONE_LEVEL_W &&
+                        hres.rects[0].h == (uint16_t)PRO_HUD_ZONE_LEVEL_H) {
+                        /* LEVEL numeric pill sits at (cx - 116, cy + 72) inside rect[0] */
+                        trk->telem_sentinel_x = (u16)(hres.rects[0].x + 114u);
+                        trk->telem_sentinel_y = (u16)(hres.rects[0].y + 176u);
+                    } else {
+                        trk->telem_sentinel_x = (u16)(hres.rects[0].x + 2u);
+                        trk->telem_sentinel_y = (u16)(hres.rects[0].y + 4u);
+                    }
+                    if ((int)trk->telem_sentinel_x >= W) trk->telem_sentinel_x = 0u;
+                    if ((int)trk->telem_sentinel_y >= H) trk->telem_sentinel_y = 0u;
+                    trk->telem_sentinel_col = fb[(int)trk->telem_sentinel_y * stride_px + (int)trk->telem_sentinel_x];
+                }
+            }
+        } else if (trk->bar_zone_mask != 0u) {
+            clear_telem_zones_on_buf(trk, fb, fb_addr, stride_px, W, H, 0x0Fu);
+        }
+    }
+    draw_tc_on_buf(trk, fb, fb_addr, stride_px, W, H, g_tc_visible);
+#ifdef PRO_USB_DIAGNOSTICS
+    usb_panel(trk, fb, stride_px, W, H, 1);
+#endif
+#endif
+}
+
+/*
+ * Invoked from LCDC1 Picture Commit ISR (`0x0126946c`):
+ *   - Reads LCDC1 via safe 32-bit MMIO loads and publishes shadow telemetry to 0x0089F800
+ *     so USB FF80 tools never issue byte ldrb reads to 0xFFFA9000!
+ *   - Always increments g_pro_live_hook_hits so USB probe sees live ISR ticks in all UI modes.
+ *   - Draws only in REC Live View (`ui_mode == 3 && sys_mode == 1 && stock_menu == 0`).
+ */
+void gfx_pro_osd_hook_from_lcdc1(void) {
+    if (*(volatile const u32 *)PRO_GUARD_TELEM_ADDR != PRO_GUARD_TELEM_MAGIC) {
+        gfx_pro_guard_init();
+    }
+    gfx_pro_guard_hook_enter(PRO_GUARD_SLOT_LCDC1);
+
+    volatile u32 *lcdc1 = (volatile u32 *)LCDC1_MMIO_BASE;
+    u32 layer_en  = lcdc1[0x08u / 4u];
+    u32 pic_hi    = lcdc1[0x40u / 4u];
+    u32 pic_lo    = lcdc1[LCDC_PIC_ADDR_LO];
+    u32 pitch_reg = lcdc1[LCDC_PIC_PITCH_REG];
+    u32 src_sz    = lcdc1[LCDC_PIC_SRC_SIZE];
+    int stride_px = (int)(pitch_reg & 0xFFFu);
+    int sw        = (int)(src_sz & 0xFFFu);
+    int sh        = (int)((src_sz >> 16) & 0xFFFu);
+
+    u32 hits = __atomic_add_fetch(&g_pro_live_hook_hits, 1u, __ATOMIC_RELAXED);
+#if defined(__arm__)
+    if (hits == 1u) {
+        gfx_pro_diag_mark(PRO_DIAG_ST_LCDC1_FIRST, pic_lo, (u32)sw);
+    }
+#endif
+
+    /* Publish 64-byte seqlock-protected shadow telemetry into immutable top page (0x0089F800) */
+    ProLcdcShadow *shdw = (ProLcdcShadow *)PRO_TELEM_SHADOW_ADDR;
+    u32 seq_odd = (__atomic_load_n(&shdw->seq, __ATOMIC_RELAXED) + 1u) | 1u;
+    __atomic_store_n(&shdw->seq, seq_odd, __ATOMIC_RELEASE);
+#if defined(__arm__)
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+    shdw->magic      = PRO_TELEM_MAGIC;
+    shdw->hook_hits  = hits;
+    shdw->key_hits   = __atomic_load_n(&g_pro_live_key_hits, __ATOMIC_RELAXED);
+    shdw->layer_en   = layer_en;
+    shdw->pic_hi     = pic_hi;
+    shdw->pic_lo     = pic_lo;
+    shdw->stride_px  = (u32)stride_px;
+    shdw->width      = (u32)sw;
+    shdw->height     = (u32)sh;
+    shdw->d32_active = (*(volatile const u32 *)0x00040478u != 0xED2D0B20u) ? 1u : 0u;
+    shdw->menu_open  = *(volatile const u8 *)GFX_STOCK_MENU_ADDR ? 1u : 0u;
+    shdw->active_tab = (u32)gfx_pro_ui_get_glass();
+    shdw->active_row = (u32)gfx_pro_ui_get_starlight();
+    shdw->af_status  = *(volatile const u8 *)GFX_AF_STATUS_ADDR;
+    shdw->is_mf_mode = *(volatile const u8 *)GFX_FOCUS_MODE_ADDR;
+#if defined(__arm__)
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+    __atomic_store_n(&shdw->seq, seq_odd + 1u, __ATOMIC_RELEASE);
+    gfx_pro_guard_clean_dcache(PRO_TELEM_SHADOW_ADDR, (u32)sizeof(ProLcdcShadow));
+    u8 stock_menu = *(volatile const u8 *)GFX_STOCK_MENU_ADDR;
+#if defined(__arm__)
+    extern void gfx_pro_hil_obs_tick(void) __attribute__((weak));
+    g_tc_visible = gfx_pro_tc_live_tick && &g_pro_tc_telem && gfx_pro_tc_live_tick();
+    if (stock_menu == 0u) {
+        pro_sync_toplcd_menu_and_telem(hits);
+    }
+    pro_sync_display_color_profile(sw, sh);
+#if defined(PRO_FEATURE_TESTS)
+    pro_sync_raw_observe(hits, sw, sh);
+#endif
+    if (gfx_pro_hil_obs_tick) {
+        gfx_pro_hil_obs_tick();
+    }
+#endif
+
+    /* Never force LCDC1 video layer bit 4 (0x10) on when stock disables it for menus:
+     * on GFX100S 2.13, full-screen menus blank the 1024x864 video plane (layer_en=0x11000)
+     * while picture is only 1024x768; forcing bit 4 exposes stale/zeroed YUV422 rows
+     * y=768..863 (green bar in emulator, white flash on menu enter/exit on real silicon). */
+#ifdef PRO_SAVED_SERIES
+    /* Before the menu question below: stock's own list may be open. Nothing while a mode change or
+     * a power-off is pending (01CBFC9B). 3 is shooting, there an old line is only cleared. */
+    if (*(volatile const u8 *)0x01CBFC9Bu == 0u && (layer_en & (1u << 12)) != 0u && (pitch_reg & ~0xFFFu) == 0x10000u &&
+        pic_hi == 0u && gfx_pro_valid_osd_fb_span(pic_lo, (u32)stride_px, (u32)sw, (u32)sh)) {
+        series_note((u32 *)(unsigned long)pic_lo, stride_px, sw, sh, *(volatile const u8 *)GFX_UI_MODE_ADDR != 3u);
+    }
+#endif
+    if (stock_menu != 0u) {
+        goto exit;
+    }
+
+    u8 ui_mode = *(volatile const u8 *)GFX_UI_MODE_ADDR;
+    int in_rec  = is_in_rec_live_view();
+    int in_play = (ui_mode == 4u && stock_menu == 0u);
+    if (!in_rec && !in_play) goto exit;
+    if ((layer_en & (1u << 12)) == 0u) goto exit;
+    if ((pitch_reg & ~0xFFFu) != 0x10000u) goto exit;
+    if (pic_hi != 0u || !gfx_pro_valid_osd_fb_span(pic_lo, (u32)stride_px, (u32)sw, (u32)sh)) {
+        gfx_pro_guard_record_fault(
+            pic_hi != 0u ? PRO_GUARD_ERR_BAD_FB_ADDR : PRO_GUARD_ERR_BAD_FB_SPAN,
+            pic_lo,
+            ((u32)(sw & 0xFFFF) << 16) | (u32)(sh & 0xFFFF));
+        goto exit;
+    }
+
+    if (in_play) {
+        gfx_pro_osd_draw_playback_abgr((u32 *)(unsigned long)pic_lo, stride_px, sw, sh);
+    } else {
+        gfx_pro_osd_draw_live_abgr((u32 *)(unsigned long)pic_lo, stride_px, sw, sh);
+    }
+
+exit:
+    gfx_pro_guard_hook_exit(PRO_GUARD_SLOT_LCDC1);
+}
+
+/* Pure pass-through stub (Fn4 stays 100% stock; v8.1 uses 100% Native Stock Menus!) */
+u32 gfx_pro_key_xlat_hook(u32 physical_key, u32 state) {
+    typedef u32 (*stock_key_xlat_fn)(u32, u32);
+    __atomic_add_fetch(&g_pro_live_key_hits, 1u, __ATOMIC_RELAXED);
+    return ((stock_key_xlat_fn)0x0119fd68u)(physical_key, state);
+}

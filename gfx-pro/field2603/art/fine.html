@@ -1,0 +1,143 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-2.0-only | 图像来源见原图旁的链接，素材独立于程序代码 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'">
+<title>肩屏精修 · GFX PRO 0.27.01</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#1a2723;--hot:#ac3e1b;--line:#dce0da;--muted:#606963;--bg:#eef0eb;--green:#175343}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif}
+main{width:min(1160px,95%);margin:18px auto 40px}
+h1,h2,p{margin:0}h1{font-size:22px;letter-spacing:.06em}h2{font-size:16px}b{font-weight:650}
+button,a,input,select{font:inherit;color:inherit;accent-color:var(--hot)}
+button,a,select{cursor:pointer}a{color:inherit;text-underline-offset:3px}
+button,select{border:1px solid var(--line);border-radius:8px;background:white;padding:6px 12px;font-weight:550}
+button:hover:not(:disabled),a:hover{filter:brightness(.93)}button:disabled{opacity:.47;cursor:default}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible,canvas:focus-visible{outline:3px solid #2584e1;outline-offset:3px}
+small,.hint{font-size:12px;color:var(--muted)}
+header,.row,.bar,.tools,.meta,.brand,.cmd{display:flex;align-items:center;gap:10px}
+header,.row,.bar,.meta{justify-content:space-between}header,.tools,.cmd,.meta{flex-wrap:wrap}
+.brand{font:bold 14px Consolas,monospace;letter-spacing:.06em}
+.brand::before{content:"";width:7px;height:16px;background:var(--hot);transform:skew(-12deg)}
+.brand span{color:var(--muted);font-size:12px}
+#send{background:var(--hot);color:white;border-color:var(--hot);padding-inline:17px}
+#album{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:8px;margin:14px 0}
+#album button{padding:4px;font-size:12px;position:relative;overflow:hidden;border:2px solid transparent;background:#fdfefb}
+#album button[aria-pressed=true]{border-color:var(--hot);color:var(--hot)}
+#album canvas{display:block;width:100%;aspect-ratio:304/230;height:auto;background:#e4e8e3;border-radius:4px;margin-bottom:4px}
+#album span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#album b{position:absolute;top:7px;left:7px;font:600 12px Consolas;color:#fff;background:#1b2422e6;padding:2px 5px;border-radius:4px}
+#album .edited:after{content:"";position:absolute;top:9px;right:8px;width:9px;height:9px;border-radius:50%;background:#e26e35;box-shadow:0 0 0 2px #fff}
+.shell{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(385px,1fr);border-radius:16px;background:white;box-shadow:0 8px 26px #12341e0b;overflow:hidden}
+.view{background:#1d2624;color:#fafbf6;padding:15px 20px;min-width:0}
+.stage{position:sticky;top:12px}
+.meta{gap:6px}.meta strong{font-size:16px}
+.view button,.view select{background:#2b3633;border-color:#50615a;color:#f4f7f1;padding:5px 10px;font-size:13px}
+.view button[aria-pressed=true]{color:#212b27;background:#eff4eb}
+#viewport{display:flex;margin:13px 0;overflow:auto;background:#131a18;border-radius:9px;scrollbar-color:#727d75 #1c2522;overscroll-behavior:contain;max-height:510px;min-height:260px}
+#viewport.enlarged{height:min(55vh,510px)}
+#surface{position:relative;margin:auto;flex:none;width:min(100%,608px);line-height:0;overflow:hidden}
+#surface:focus-within{outline:2px solid #ffba90}
+#screen,#overlay{width:100%;height:auto;image-rendering:pixelated;display:block;touch-action:none}
+#overlay{position:absolute;inset:0;pointer-events:none}
+#screen.free{cursor:grab}#screen.free:active{cursor:grabbing}#screen.paint{cursor:crosshair}
+#pointer{position:absolute;pointer-events:none;border:1.5px solid #ff662b;border-radius:50%;box-shadow:0 0 0 1px #fff,0 0 0 2px #15151599;transform:translate(-50%,-50%);aspect-ratio:1}
+.view small,.view .hint{color:#c0cdc6}.view .tools{gap:6px}
+#guide{display:block;min-height:22px;margin-top:4px}
+.foot{display:flex;align-items:center;gap:18px;border-top:1px solid #46534f;margin-top:12px;padding-top:10px}
+#map{width:116px;touch-action:none;background:#141b19;border-radius:5px}
+.foot a{font-size:12px;margin-right:10px;color:#d0e2d5}
+.settings{padding:18px 22px;min-width:0}
+.settings section{border-bottom:1px solid var(--line);padding:13px 0}
+.settings section:first-child{padding-top:0}
+.settings .row{margin-bottom:4px}
+.seg{display:flex;align-items:stretch;background:var(--bg);padding:3px;gap:2px;border-radius:9px}
+.seg button{flex:1;border:none;font-size:13px;padding:5px 9px;background:transparent}
+.seg button[aria-pressed=true]{background:white;color:var(--green);box-shadow:0 1px 4px #0001}
+#layers{margin:9px 0}#layers button{font-size:14px}
+#layers button[aria-pressed=true]{color:white;background:var(--green)}
+#layers em{font:12px Consolas,monospace;font-style:normal;margin-left:4px;white-space:nowrap}
+.axis{display:grid;grid-template-columns:76px 1fr 49px;gap:10px;align-items:center;min-height:35px}
+input[type=range]{width:100%;min-width:0;cursor:pointer;margin:0}
+input:disabled{opacity:.42;cursor:default}
+output{font:600 14px Consolas,monospace;text-align:right;color:var(--hot)}
+.text{color:var(--hot);border:none;padding:3px 1px;font-size:13px}
+#brush{margin-top:8px}#brush .bar{margin:6px 0}
+#brush label{white-space:nowrap}.check{display:flex;align-items:center;gap:4px;font-size:13px;cursor:pointer}
+#mask{width:16px;height:16px}#framing{margin-top:7px}
+#save{background:#eef3ef;border:none;width:100%;color:var(--green);margin-top:14px;padding:10px}
+#status{margin-top:7px;color:var(--muted);font-size:13px;min-height:20px}#status.bad{color:#b13618}
+details{margin:14px 0;color:var(--muted);font-size:13px}
+summary{font-weight:600;cursor:pointer}details p{margin-top:7px}
+[hidden]{display:none!important}
+@media(max-width:950px){.shell{grid-template-columns:minmax(0,1fr) 365px}.settings{padding:16px}.view{padding:14px}#album{gap:4px}}
+@media(max-width:800px){main{max-width:650px}.shell{display:block}#album{grid-template-columns:repeat(4,minmax(0,1fr))}.stage{position:static}.tools,.cmd{gap:6px}.view{padding:12px}#viewport{min-height:185px;margin:8px 0}.foot{margin-top:6px;padding-top:6px}header{gap:6px}.foot #map{width:88px}}
+@media(max-width:430px){.settings{padding:13px}.axis{grid-template-columns:72px 1fr 43px;gap:7px}.meta strong{font-size:14px}.seg button{padding:6px}#album button{padding:2px}#album b{left:4px;top:4px;font-size:10px}#album span{font-size:11px}.brand span{display:none}#album{margin:9px 0}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="tools"><div class="brand">GFX PRO <span>0.27.01</span></div><h1>肩屏精修</h1></div>
+<div class="cmd"><small id="count"></small><button id="open">导入参数</button><input type="file" id="file" hidden accept=".json,application/json"><button id="send" disabled>导出修改参数</button></div></header>
+<nav id="album" aria-label="选择静态壁纸"></nav>
+<div class="shell">
+<section class="view" aria-label="实时预览"><div class="stage">
+<div class="meta"><strong id="name">正在载入</strong>
+<div class="tools"><button id="demo" aria-pressed="false">查看卡版</button>
+<button id="before" aria-pressed="false">隐藏局部</button>
+<select id="scale" aria-label="放大预览"><option value="0">适应窗口</option><option value="1">原大 1×</option><option value="2">放大 2×</option><option value="3">放大 3×</option><option value="4">放大 4×</option></select></div></div>
+<div id="viewport"><div id="surface">
+<canvas id="screen" width="304" height="230" tabindex="0" aria-label="肩屏壁纸黑白预览，选中眼睛或面部后涂抹"></canvas>
+<canvas id="overlay" width="304" height="230" aria-hidden="true"></canvas><div id="pointer" hidden></div>
+</div></div>
+<div class="bar"><b id="method"></b><div class="tools"><button id="undo" disabled>撤销</button><button id="redo" disabled>重做</button></div></div>
+<small id="guide"></small>
+<div class="foot"><canvas id="map" width="320" height="182" aria-label="原图取景范围"></canvas>
+<div><small id="size"></small><br><a id="choose" download>保存原图</a><a id="credit" target="_blank" rel="noopener noreferrer">来源</a><a id="motion" href="动态对照.html" target="_blank" rel="noopener">看动画</a></div></div>
+</div></section>
+<div class="settings">
+<section>
+<div class="row"><h2>全局画面</h2><button class="text" id="reset">还原这张</button></div>
+<div class="axis"><label for="cut">黑白阈值</label><input type="range" id="cut" min="1" max="255" value="134"><output id="value" for="cut"></output></div>
+<div class="axis"><label for="strength">抖动强度</label><input type="range" id="strength" min="0" max="100" step="1" value="0"><output id="density" for="strength"></output></div>
+<div class="row"><small>0% 纯黑白　·　100% 完整误差扩散</small>
+<div class="seg" role="group" aria-label="导出极性"><button data-key="inverse" data-v="0">正色</button><button data-key="inverse" data-v="1">反色</button></div></div>
+</section>
+<section>
+<div class="row"><h2>局部阈值</h2><small id="region"></small></div>
+<div class="seg" id="layers" role="group" aria-label="选择调整区域">
+<button data-layer="0">眼睛<em id="eyeValue"></em></button><button data-layer="1">面部<em id="faceValue"></em></button><button data-layer="2">移动构图</button>
+</div>
+<div id="brush">
+<div class="bar"><div class="seg" role="group" aria-label="画笔模式"><button id="pen">画笔</button><button id="rubber">擦除</button></div>
+<label class="check"><input type="checkbox" id="mask">显示选区</label><button id="clear" class="text">清空本区</button></div>
+<div class="axis"><label for="offset" id="localLabel">眼睛阈值</label><input type="range" id="offset" min="-128" max="128" step="1"><output id="delta" for="offset"></output></div>
+<div class="axis"><label for="radius">笔刷直径</label><input type="range" id="radius" min="1" max="100" value="14"><output id="diameter" for="radius"></output></div>
+<div class="axis"><label for="soft">边缘柔化</label><input type="range" id="soft" min="0" max="100" value="35"><output id="softValue" for="soft"></output></div>
+<p class="hint" id="tip"></p>
+</div>
+<div id="crop" hidden>
+<div class="bar"><div class="seg"><button data-key="cover" data-v="0">完整适配</button><button data-key="cover" data-v="1">居中铺满</button></div><button id="center" class="text">还原居中</button></div>
+<div id="framing">
+<div class="axis"><label for="zoom">缩放</label><input id="zoom" type="range" min="100" max="350" step="1"><output id="outzoom" for="zoom"></output></div>
+<div class="axis"><label for="x">左右</label><input id="x" type="range" min="0" max="100" step="1"><output id="outx" for="x"></output></div>
+<div class="axis"><label for="y">上下</label><input id="y" type="range" min="0" max="100" step="1"><output id="outy" for="y"></output></div>
+</div>
+</div>
+</section>
+<button id="save" disabled>导出当前壁纸</button>
+<p id="status" role="status" aria-live="polite"></p>
+</div></div>
+<details><summary>精修与导出说明</summary>
+<p>选择眼睛或面部，在大图上涂出区域，再调整相对全局的阈值。橙色标记眼睛，青色标记面部。重叠时眼睛优先。选区随原图移动，预览放大仅改变查看比例。</p>
+<p>滚动条可查看放大区域。按住 Alt 拖动可平移预览。Ctrl + Z 撤销画笔，Ctrl + Shift + Z 重做。切换图片会保留本页调整，橙点标出修改过的图。</p>
+<p>导出修改参数后，回到本页导入 JSON 即可续调。单张 BIN 使用当前黑白效果，选区颜色和对照状态不会写入。关闭或刷新前请保存修改。</p>
+</details>
+</main>
+<script>
+/*APP*/
+</script>
+</body></html>

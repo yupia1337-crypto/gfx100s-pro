@@ -1,0 +1,1086 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>黑匣子 · GFX PRO 1.04.02</title>
+<style>
+:root{color-scheme:dark;--bg:#16181b;--sheet:#23262a;--ink:#f6f7f8;--muted:#bfc4cc;--rule:#41464d;--red:#ff666a;--good:#9edabc;--warn:#ffc687;--info:#a0caf7}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;overflow-wrap:anywhere}
+.wrap{max-width:1210px;margin:auto;padding:0 28px}header{border-bottom:1px solid var(--rule);background:#101114}
+.row,.group,.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.row{justify-content:space-between}.group{gap:16px}.bar{min-height:60px;padding-block:12px}
+.brand{font:bold 22px/1 Arial;letter-spacing:1.6px;border-left:4px solid var(--red);padding-left:10px}
+.tag,.version,.count,.clock,.num{font-variant-numeric:tabular-nums}.tag,.version{font:13px/1.55 Consolas,"Microsoft YaHei",monospace}.tag{display:inline-block;border:1px solid var(--rule);border-radius:4px;padding:2px 8px}
+h1,h2,h3,p,dl,dd,ul,ol{margin:0}h1{font-size:32px;letter-spacing:.04em}h2{font-size:19px}h3{font-size:16px}h1 small{font-size:14px;font-weight:400;letter-spacing:0}
+.version,.dim,small,footer,dt{color:var(--muted)}.dim,small{font-size:14px}.good{color:var(--good)}.warn{color:var(--warn)}.info{color:var(--info)}
+button,select,a{font:inherit;color:inherit}button,select,.action{background:#2c3036;border:1px solid #606671;border-radius:5px;min-height:40px;padding:7px 13px;cursor:pointer;max-width:100%;font-size:14px}
+button:hover,select:hover,.action:hover{background:#373c44}button.primary{background:#f7f7f6;border-color:#f7f7f6;color:#17191c;font-weight:650}button.primary:hover{background:#e4e7eb}
+button:disabled{cursor:default;opacity:.48}a{text-underline-offset:4px}:focus-visible{outline:2px solid var(--red);outline-offset:3px}
+[hidden]{display:none!important}.confirm{display:block;margin-top:10px;color:var(--muted);font-size:14px}.confirm input{width:17px;height:17px;vertical-align:middle;accent-color:var(--warn)}
+.intro{margin:25px 0 14px}.intro p{margin-top:4px}.chooser,details,.panel,.metrics{border:1px solid var(--rule);border-radius:7px;background:var(--sheet)}
+.chooser{padding:19px 21px;border-left:3px solid var(--red)}.chooser p{margin-top:10px}.chooser.over{outline:2px solid var(--info)}
+#message{margin:13px 0;min-height:24px}.starter{display:grid;grid-template-columns:repeat(3,1fr);gap:15px;margin:21px 0}.starter div{border-top:1px solid var(--rule);padding:15px 5px 0 0}.starter p{margin-top:6px}
+details{padding:13px 18px;margin:16px 0}summary{font-weight:600;cursor:pointer}details p,details ol,details ul{margin-top:10px}ol,ul{padding-left:22px}li+li{margin-top:5px}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px}.metrics div{padding:15px 20px}.metrics div+div{border-left:1px solid var(--rule)}dt{font-size:14px}dd{font-size:25px;font-weight:650;font-variant-numeric:tabular-nums}
+.panel{padding:17px 20px;margin:14px 0}.panel p+p{margin-top:6px}.panel h2{margin-bottom:4px}
+.selectors{margin:14px 0}.selectors select{max-width:min(420px,100%)}.selectors label{display:flex;align-items:center;gap:8px;max-width:100%}.selectors select{min-width:0}
+.summary{display:grid;grid-template-columns:1.15fr 1fr 1fr;gap:20px;padding-top:13px;border-top:1px solid var(--rule);margin-top:13px}.summary dd{font-size:19px;margin:4px 0}
+#state{font-size:21px}#hints{font-size:14px;margin-top:13px}.events{padding:0;list-style:none}.events li{margin:0;border-bottom:1px solid var(--rule);display:grid;grid-template-columns:78px 145px 100px 155px 1fr;gap:8px;align-items:baseline;padding:12px 4px}
+.events .head{color:var(--muted);font-size:13px;padding-bottom:6px}.clock,.num{font-family:Consolas,monospace;font-size:14px}.num{color:var(--muted)}
+.event{position:relative;padding-left:15px}.event::before{content:"";position:absolute;left:0;top:9px;width:6px;height:6px;background:currentColor;border-radius:50%}
+.pager{margin-top:14px}footer{border-top:1px solid var(--rule);font-size:13px;margin-top:26px;padding:15px 0 32px}
+@media(max-width:870px){.wrap{padding-inline:17px}.summary{grid-template-columns:repeat(2,minmax(0,1fr));gap:11px}.summary div:first-child{grid-column:1/-1}.events li{grid-template-columns:75px 135px 1fr;gap:5px}.events .head{display:none}.event{grid-column:1/3}.events li .desc{grid-column:1/-1}.starter{grid-template-columns:1fr;gap:11px}.starter div{padding-top:10px}.metrics div{padding:12px}.metrics dd{font-size:23px}}
+@media(max-width:600px){.wrap{padding-inline:12px}.intro{margin-top:15px}h1{font-size:26px}.bar .group{gap:8px}.brand{font-size:18px}.bar .tag{font-size:12px}
+.chooser,.panel,details{padding:13px}.actions{gap:8px}.actions button{flex:auto}.metrics{grid-template-columns:1fr 1fr}.metrics div:nth-child(3){border-left:none}.metrics div:nth-child(n+3){border-top:1px solid var(--rule)}
+.selectors label,.selectors select{width:100%}.selectors label{flex-wrap:wrap}.events li{grid-template-columns:auto 1fr auto;gap:5px 10px}.summary{grid-template-columns:1fr}.event,.events li .desc{grid-column:1/-1}.row{gap:8px}.num,.clock{font-size:13px}}
+</style>
+</head>
+<body>
+<header><div class="wrap row bar"><div class="group"><span class="brand">GFX PRO</span><span class="version">查看器 1.04.02</span></div><span class="tag good">本机离线</span></div></header>
+<main class="wrap">
+<noscript>请使用允许本地 JavaScript 的浏览器打开此文件。</noscript>
+<div class="row intro"><div><h1>黑匣子 <small class="dim">GFX100S · 0.26.03</small></h1><p class="dim">按开机批次查看启动、触拍、录像模式请求和壁纸记录。</p></div><a href="#help">如何看待黑屏和记录缺口</a></div>
+<section id="drop" class="chooser" aria-label="载入本地记录">
+<div class="actions">
+<button id="open" class="primary">选择日志文件</button>
+<button id="folder" hidden>选择 GFXBOX 或 GFXLOG</button>
+<button id="demo">查看模拟示例</button>
+<button id="save" disabled>导出本批 TXT</button>
+<button id="reset" disabled>清空</button>
+</div>
+<input id="files" type="file" accept=".csv,.txt" multiple hidden><input id="directory" type="file" webkitdirectory multiple hidden>
+<p class="dim" id="how">0.26.01～0.26.03 可一起读取同份 GFXBOX 备份。核对拍摄时可同时加入 GFXLOG 中的 GP 文件。旧版 BB 请单独查看。</p>
+</section>
+<p id="message" role="status" aria-live="polite">还没有载入记录。无需连接相机。</p>
+<div id="start" class="starter">
+<div><h3>01　选择同一份备份</h3><p class="dim">日志目标为卡 A，即使照片设为卡 B。请保留原始文件名，按卡和备份分开查看。无需选入照片。</p></div>
+<div><h3>02　核对最后阶段</h3><p class="dim">先看来源和记录缺口，再核对最后可信事件与时间间隔。计时来自机身，和当地时间无关。</p></div>
+<div><h3>03　保留复测证据</h3><p class="dim">导出脱敏中文 TXT。0.08.00 只支持 GP，若本次启动黑屏且无新日志，旧记录无法说明本次经过。</p></div>
+</div>
+<div id="results" hidden>
+<dl class="metrics">
+<div><dt>开机批次</dt><dd id="sessions">0</dd></div>
+<div><dt>黑匣子事件</dt><dd id="events">0</dd></div>
+<div><dt>需核对批次</dt><dd id="uncertain">0</dd></div>
+<div><dt>GP 照片行</dt><dd id="photos">0</dd></div>
+</dl>
+<p class="dim" id="originText"></p>
+<p class="dim" id="scope"></p>
+<label class="confirm"><input id="simulated" type="checkbox"> 这是模拟器输出（即使行内标为 CAMERA）</label>
+<label class="confirm"><input id="confirm" type="checkbox"> 我已核实来自同一卡、同一份完整备份，没有删改或混放日志</label>
+<div id="warnings" class="panel" hidden><h2 class="warn">本批提示</h2><ul id="issues"></ul></div>
+<section id="browser">
+<div class="row selectors">
+<label><span>开机批次</span><select id="batch"></select></label>
+<div class="actions"><button id="prev">较新批次</button><button id="next">较早批次</button></div>
+</div>
+<section class="panel">
+<div class="row"><h2 id="state"></h2><span id="source" class="tag"></span></div>
+<p class="dim" id="meaning"></p>
+<dl class="summary">
+<div><dt id="stageLabel">最后可信阶段</dt><dd id="stage"></dd><small id="stageAt"></small></div>
+<div><dt>距前一条事件</dt><dd id="interval"></dd><small id="duration"></small></div>
+<div><dt>开机检查 · PRIOR</dt><dd id="previous"></dd><small id="loss"></small></div>
+</dl>
+<p class="dim" id="prior"></p><p id="observed" class="info"></p><ul id="hints" class="warn"></ul>
+</section>
+<section class="panel">
+<div class="row"><h2>事件时间线</h2><span id="range" class="dim"></span></div>
+<ol id="timeline" class="events"></ol>
+<div class="row pager"><button id="earlier">较早记录</button><span class="count" id="page"></span><button id="later">较晚记录</button></div>
+</section>
+</section>
+<section id="gp" class="panel" hidden><h2>GP 照片记录 <span class="tag">独立参考</span></h2><p id="gpStatus"></p><p class="dim">GP 的 16 列没有开机批次号。仅当存在 GP_REF，且同源序号与计时均唯一吻合时才列为候选。首报组件不代表拍摄张数。</p></section>
+</div>
+<details id="help"><summary>如何判断结束状态与记录缺口</summary>
+<ol>
+<li>一次选择一份本机备份。0.26.01～0.26.03 从 GFXBOX 读取 BB，允许不同开机批次使用不同版本。旧版从 GFXLOG 读取。GP 照片日志仍在 GFXLOG。照片可另存卡 B。请保留 CSV 原始文件名和内容。</li>
+<li>0.26.03 的摄像模式第一列记录原厂流程收到的行号请求。OG10、OG12 是否生效请核对菜单回显和录像文件。肩屏壁纸记录区分库选项、保存偏好、恢复和普通刷新返回，实际显示以机身为准。</li>
+<li>若启动时就黑屏，可能连首次安全写入的记录都没有。若本次没有新文件，先前的文件无法说明本次启动经过。仅见启动或心跳时，也无法确定后续步骤是否执行。</li>
+<li>试选、确认请求、读表、发布、取景与静态处理分别查看。菜单值无法证明实际成像。快门屏只表明界面状态。</li>
+<li>从机身程序 0.15.02 起，CUSTOM 快捷项有独立标记。旧版可能将它记在静态或电影胶片组。SD 表编号 10、11、12 分别指 RA.CUB、FC.CUB、WPLUS.CUB。读表请求、读取返回和发布分开记录。</li>
+<li>共享表 ID4、监看表 ID5 分别记录应用成功返回的表指针及来源。旧缓存和新发布路径各区分 RA、FC、W+。卡表指针只标来源，具体文件、预览和成片效果仍需核实。</li>
+<li>“画幅选择”表示进入或退出 2880×2160 选择状态，返回上一设置也可能产生这类记录。起录和停录需另核。</li>
+<li>从 0.15.04 起，录像设置、S1 按下、S2 按下和录像屏出现可各带一份当时的设置。原画幅与 2880 标记分列。码率为设置档位。输出原值 1 表示转 FHD，0 和 3 保留原值。按键与屏幕记录仅说明观察到相应状态，实际录像请核对视频文件。</li>
+<li>“帧率设置”记录切入 2880 时的录放档位差异或原厂同档重提交返回。两者显示的都是提交前的界面帧率，无法确认同步或起录。“录像请求”记录 4:3 的 2880 分支。帧率字段依次为界面录制、界面回放、运行录制、运行回放。未读处不推算。</li>
+<li>“普通录像请求”记录非 4:3 分支在界面 UI 或录制服务的判断。放行表示调用原厂录像逻辑，拒绝分为混合表和其他状态不一致。这里没有记录具体分辨率、编码或码率。是否起录需结合机身计时和实际视频文件核实。</li>
+<li>“原厂调用返回”分别记录界面、录制服务原调用返回零或非零。两种值都不推断成功或失败。没有返回记录时也可能存在漏记。</li>
+<li>保存任务 0 → 0 记录的是任务类型。WHY13 表示该组件未通过 GP 介质条件，照片本身仍可能已保存。GP 入队后还需核对对应的 GP 文件。</li>
+<li>优先看本次开机写入的 PRIOR。它仅描述当时检查到的旧块。“首次可见”只表示当前选择里没有更早的可读批次。前一可见批次可能与本次之间隔着未落盘的开机。选择多个文件时，先核实来自同一卡和同一备份。</li>
+<li>关机请求只证明观察到请求。退出阶段指关机状态下的肩屏更新调用，真实关机末期可能只留在内存。既不能确认断电成功，也不要求每次都有这一行。若请求后仍有活动，请核对先后顺序。</li>
+<li>时间单位为 10 毫秒。机身计时到达上限后会从零继续，页面按 32 位计时计算间隔并标出回绕。跨批次、计时逆序或无法确定先后时不计算间隔。</li>
+<li>拍摄和读表优先，尾部可能还在内存中。缺少心跳、最后一行或结束标记，都无法单独证明死机。保留原始备份并记录当时操作，再做对照。</li>
+</ol>
+<p id="limits" class="dim"></p>
+</details>
+<footer>GFX PRO 黑匣子 · 只读取所选日志，不访问照片内容、不联网、不写入浏览器存储。关闭页面前请导出需要保留的记录。</footer>
+</main>
+<script id="core">
+"use strict";
+const BB=(()=>{
+const HEADER="version,origin,session,block,count,seq,tick10,kind,a,b,lost";
+const PHOTO="version,origin,sequence,dropped,tick10,folder,number,kind,route,lut,lut_source,film,touch,hdf,filename,write_lost";
+const VERSION="0.09.00",CURRENT="0.26.03",VIEWER="1.04.02";
+const inBox=v=>v==="0.26.01"||v==="0.26.02"||v===CURRENT;
+const MAX=4294967295, LIMIT={blocks:9999,count:8,bytes:1024,files:16384,entries:24576,events:131072};
+const labels=["","会话开始","应用活动","关机请求","退出阶段","菜单","滤镜","LUT 读表","对焦","快门","照片处理","保存通知","存储","空闲心跳","开机检查","GP 入队引用","页尾","录像请求","肩屏"];
+const rateSetting=r=>r.kind===17&&(r.a===5||r.a===6);
+const sizeChange=r=>r.kind===17&&r.a===7;
+const columnRequest=r=>r.version===CURRENT&&r.kind===17&&r.a===16&&r.b>=0&&r.b<=5;
+const ordinaryVideo=r=>r.kind===17&&(r.a===8||r.a===9);
+const videoReturn=r=>r.kind===17&&(r.a===10||r.a===11);
+const preLabels=["录像设置快照","S1 按下","S2 按下","录像屏出现"];
+const videoSample=r=>r.kind===17&&r.a>=12&&r.a<=15;
+const videoDecision=r=>ordinaryVideo(r)||(r.kind===17&&r.a>=1&&r.a<=4);
+const videoRefusal=r=>ordinaryVideo(r)?r.b!==0:r.kind===17&&(r.a===1||r.a===3);
+const tableReturn=r=>r.kind===6&&(r.a===8||r.a===9);
+const tableSources=[null,"旧缓存 RA","旧缓存 FC","旧缓存 W+","卡表","新发布路径 RA","新发布路径 FC","新发布路径 W+"];
+labels[19]="触屏按下";
+const touch26=["关","TEST","SHOT","DIRECT"];
+const boot26=[null,"后台任务首次运行","静态取景界面就绪","首次观察到半按屏","首次开始读取壁纸","首次壁纸读取返回","肩屏首次常规提交"];
+function eventLabel(r){
+  if(r.kind===12&&r.a===26&&inBox(r.version))return "启动";
+  if(tableReturn(r))return r.a===8?"共享表":"监看表";
+  if(sizeChange(r))return "画幅选择";
+  if(columnRequest(r))return "摄像模式请求";
+  if(rateSetting(r))return "帧率设置";
+  if(ordinaryVideo(r))return "普通录像请求";
+  if(videoReturn(r))return "原厂调用返回";
+  if(videoSample(r))return preLabels[r.a-12];
+  if(r.kind===17&&(r.a<1||r.a>4))return "未知录像事件";
+  return labels[r.kind];
+}
+const origin=o=>o==="CAMERA"?"相机标记":"模拟";
+const pad=(n,w=2)=>String(n).padStart(w,"0");
+const block=n=>"B"+pad(n,6);
+const time=t=>t==null?"未知":pad(Math.floor(t/360000))+":"+pad(Math.floor(t/6000)%60)+":"+pad(Math.floor(t/100)%60)+"."+pad(t%100);
+const gap=t=>t==null?"—":t<6000?(t/100).toFixed(2)+" 秒":time(t);
+// Same unsigned subtraction and signed ordering as bb_prior() on the camera.
+function elapsed(now,before){
+  const ticks=(now-before)>>>0;
+  return ticks>2147483647?null:ticks;
+}
+const uint=s=>/^(?:0|[1-9][0-9]{0,9})$/.test(s)&&+s<=MAX?+s:null;
+const src=o=>o==="CAMERA"||o==="SIM";
+const unique=(a,v)=>{if(!a.includes(v))a.push(v)};
+function empty(){
+  return {items:[],issues:new Map(),groups:[],duplicates:new Set(),seen:new Set(),ignored:0,partial:false,
+    imported:0,bad:0,demo:false,count:0,markers:new Set(),badBlocks:new Set(),emptyBB:new Set(),gp:{CAMERA:0,SIM:0,loss:0,bad:0,JPG:0,RAF:0,B:0,files:0,rows:[]}};
+}
+function issue(data,reason,serious=true){
+  data.issues.set(reason,(data.issues.get(reason)||0)+1);
+  if(serious)data.partial=true;
+}
+function photo(line){
+  const w=line.split(",");
+  if(w.length!==16 || w[0]!=="0.08.00" || !src(w[1]) || !["JPG","RAF"].includes(w[7]))return null;
+  const n=i=>uint(w[i]);
+  const opt=(i,a,b)=>!w[i]||(n(i)!==null&&n(i)>=a&&n(i)<=b);
+  if(!n(2)||n(3)===null||n(4)===null||n(15)===null||!opt(5,100,999)||!opt(6,1,9999)||
+     !["","A","B","AB","RAF_A_JPG_B"].includes(w[8])||!["","0","1","2","4","5","6","7","8","9","10","11","12"].includes(w[9])||
+     !["","OFF","SD","RAM"].includes(w[10])||!["","0","32","33","34","35","36","37"].includes(w[11])||
+     !opt(12,0,2)||!opt(13,0,3))return null;
+  if(w[10]&&(!w[9]||(w[10]==="OFF")!==(n(9)===0)||(w[10]==="RAM"&&(n(9)<4||n(9)>8))))return null;
+  if(n(9)>=10&&w[11]&&w[11]!=="0")return null;
+  if(w[14]){
+    const match=/^(?:DSCF|_DSF)([0-9]{4})\.(JPG|RAF)$/.exec(w[14]);
+    if(!match||+match[1]!==n(6)||match[2]!==w[7])return null;
+  }
+  return {origin:w[1],kind:w[7],seq:n(2),tick:n(4),toB:w[8]==="B",loss:!!(n(3)||n(15))};
+}
+function bbrow(line,number){
+  const w=line.split(",");
+  if(w.length!==11||(w[0]!==VERSION&&!inBox(w[0]))||!src(w[1]))return null;
+  const values=w.slice(2).map(uint);
+  if(values.includes(null))return null;
+  const [session,id,count,seq,tick,kind,a,b,lost]=values;
+  if(!session||session>number||id!==number||!count||count>LIMIT.count||!seq||!labels[kind])return null;
+  if(number-session>=256||seq>256*LIMIT.count)return null;
+  if((kind===1||kind===13||kind===16)&&(a||b))return null;
+  if(kind===14&&(a>=session||b>4||(!a&&b>0&&b<4)||(a&&b===0)))return null;
+  if(kind===15&&(!a||b))return null;
+  if(kind===19&&!inBox(w[0]))return null;
+  return {version:w[0],origin:w[1],session,id,count,seq,tick,kind,a,b,lost};
+}
+function accept(data,file,bytes){
+  const {type,number}=file, gp=type==="GP";
+  function bad(msg){
+    if(gp)data.gp.bad++;else {data.bad++;data.badBlocks.add(number)}
+    issue(data,type+" · "+msg,!gp);
+  }
+  let text="";
+  for(const v of bytes){
+    if(v!==10&&v!==13&&(v<32||v>=127)){bad("存在控制字符或非 ASCII，整份隔离");return}
+    text+=String.fromCharCode(v);
+  }
+  if(!text){if(!gp)data.emptyBB.add(number);bad("空文件");return}
+  const parts=text.split("\r\n");
+  const tail=parts.pop();
+  if(parts.shift()!==(gp?PHOTO:HEADER)){
+    bad("文件名与表头不符、格式不支持或表头不全");return;
+  }
+  if(gp){
+    data.gp.files++;
+    const rows=parts.map(photo);
+    if(tail||!rows.length||rows.length>8||rows.includes(null)||rows.some((r,i)=>r.origin!==rows[0].origin||(i&&r.seq<=rows[i-1].seq))){
+      bad("行格式、来源、行数或顺序异常，整份隔离");return;
+    }
+    for(const r of rows){
+      data.gp.rows.push(r);data.gp[r.origin]++;data.gp[r.kind]++;data.gp.loss+=Number(r.loss);
+      if(r.toB)data.gp.B++;
+    }
+    return;
+  }
+  if(!parts.length){bad("没有完整数据行，可能截断");return}
+  let reason=tail?"末行截断或有多余内容":"";
+  const rows=[];
+  let footer=null;
+  for(const line of parts){
+    const r=bbrow(line,number),first=rows[0];
+    if(!r){reason="字段、来源、块号、事件或版本异常";break}
+    if(first && (r.version!==first.version||r.origin!==first.origin||r.session!==first.session||r.count!==first.count)){
+      bad("同一文件包含矛盾的来源、会话或行数，整份隔离");return;
+    }
+    if(footer){bad("页尾后有内容，整份隔离");return}
+    if(r.kind===16){footer=r;continue}
+    if(first && rows.length>=first.count){bad("超过声明行数，整份隔离");return}
+    if(data.count+rows.length>=LIMIT.events){reason="事件数量已达上限";break}
+    rows.push(r);
+  }
+  if(!rows.length){bad(reason||"无可用行");return}
+  const first=rows[0];
+  if(first.count!==rows.length)reason=reason||"有效行少于声明行数，可能截断";
+  const last=rows.at(-1);
+  if(!footer)reason=reason||"缺 PAGE_END，视为截断";
+  else if(footer.seq!==last.seq||footer.tick!==last.tick||footer.lost!==last.lost)
+    reason=reason||"页尾与正文不符";
+  if(number===first.session&&(first.kind!==1||first.seq!==1||rows[1]?.kind!==14||rows[1].seq!==2))
+    reason=reason||"缺 START 或 PRIOR，或顺序错误";
+  if(rows.some((r,i)=>(r.kind===1||r.kind===14)&&(number!==first.session||i!==(r.kind===1?0:1))))
+    reason=reason||"重复的 START 或 PRIOR";
+  const fileRow={id:number,session:first.session,origin:first.origin,version:first.version,rows,reason,order:file.order};
+  data.items.push(fileRow);
+  data.count+=rows.length;
+  if(reason)bad(reason+"，展示可读行，不纳入阶段判断");
+}
+class Cancelled extends Error {}
+async function load(files,options={}){
+  const data=empty(),work=[];
+  const check=()=>{if(options.alive&&!options.alive())throw new Cancelled()};
+  const listCount=Math.min(files.length,LIMIT.entries);
+  if(files.length>LIMIT.entries||options.partial)issue(data,"超出目录项上限，请分批选择");
+  for(let i=0;i<listCount;i++){
+    const f=files[i];
+    if(options.folder && f.webkitRelativePath?.split("/").length!==2){data.ignored++;continue}
+    const name=String(f.name||"");
+    if(/^(ENABLE|BLACKBOX)\.TXT$/i.test(name)){
+      data.markers.add(name.toUpperCase());data.ignored++;continue;
+    }
+    const m=/^(BB|GP)([0-9]{6})\.CSV$/i.exec(name);
+    if(!m){
+      if(/\.csv$/i.test(name)){
+        if(/^GP/i.test(name))data.gp.bad++;
+        issue(data,"名称不符合 BB 或 GP 六位编号，已跳过",!/^GP/i.test(name));
+      }
+      else data.ignored++;
+      continue;
+    }
+    if(work.length>=LIMIT.files){issue(data,"文件数量已达上限，请分批选择");break}
+    const type=m[1].toUpperCase(),number=+m[2],key=type+number;
+    if(number<1||number>(type==="GP"?8192:LIMIT.blocks)){
+      if(type==="GP")data.gp.bad++;
+      issue(data,type+" · 文件编号越界",type==="BB");continue;
+    }
+    if(data.seen.has(key)){
+      data.duplicates.add(key);
+      issue(data,type+" · 同号文件出现多次，未合并",type==="BB");
+    }
+    data.seen.add(key);
+    work.push({type,number,key,f,order:i+1});
+  }
+  work.sort((x,y)=>x.type.localeCompare(y.type)||x.number-y.number);
+  for(const item of work){
+    check();
+    if(data.duplicates.has(item.key)&&item.type==="GP"){data.gp.bad++;continue}
+    const f=item.f,gp=item.type==="GP";
+    try{
+      if(!Number.isInteger(f.size)||f.size<0||f.size>LIMIT.bytes){
+        issue(data,item.type+" · 单份超过大小限制，已隔离",!gp);
+        if(gp)data.gp.bad++;else {data.bad++;data.badBlocks.add(item.number)}
+        continue;
+      }
+      const buf=new Uint8Array(await f.slice(0,f.size).arrayBuffer());
+      check();
+      if(buf.length!==f.size)throw new Error();
+      accept(data,item,buf);
+    }catch(e){
+      if(e instanceof Cancelled)throw e;
+      if(gp)data.gp.bad++;else {data.bad++;data.badBlocks.add(item.number)}
+      issue(data,item.type+" · 读取失败，已跳过",!gp);
+    }
+    data.imported++;
+    if(!(data.imported%64)){
+      if(options.progress)options.progress(data.imported,work.length);
+      await new Promise(resolve=>setTimeout(resolve,0));
+    }
+  }
+  check();
+  return analyze(data);
+}
+const priorName=["未见旧块","旧块仅见活动","旧块有关机请求","旧块有退出记录","未知或缺损"];
+const gpKey=r=>r.origin+"/"+(r.kind===15?r.a:r.seq)+"/"+r.tick;
+function indexBy(rows,key){
+  const map=new Map();
+  for(const r of rows){const k=key(r);if(!map.has(k))map.set(k,[]);map.get(k).push(r)}
+  return map;
+}
+function describe(r){
+  const {a,b,kind}=r;
+  if(kind===1)return "本次后台会话开始";
+  if(kind===13)return "后台空闲时留下的心跳";
+  if(kind===14)return (a?block(a)+" · ":"")+priorName[b];
+  if(kind===15)return "GP 事件 #"+a+" 已入队";
+  return detail(r);
+}
+const menuGroups={0x451:["静态胶片",37],0x454:["电影胶片",37],0x7D9:["CUSTOM",9],0x80D:["触摸",2],0x80E:["HDF",3],0x80F:["肩屏",2],0x81F:["画幅",1],0x82F:["LUT 强度",4]};
+const filmCards=[["RA","RA.CUB"],["FC","FC.CUB"],["W+","WPLUS.CUB"]];
+function lutName(v,version){
+  if((version==="0.26.02"||version===CURRENT)&&v>=13)return v===37?"Y25 SKY BLOCKS":null;
+  if(version==="0.26.01" && v>=13 && v<=51)return "Y"+pad(v-12);
+  const card=filmCards[v-10];
+  if(card)return "SD 表 "+v+" · "+card[0]+" · LUTS/"+card[1];
+  return v===0?"关":v===1?"仅显示":v===2?"拍摄与显示":v>=4&&v<=9?"槽 "+(v-3):null;
+}
+const rates=["未读或未知","23.98","24","25","29.97","50","59.94"];
+const rateFields=["界面录制","界面回放","运行录制","运行回放"];
+function movieSettings(b){
+  if(!(b&0x8000))return b===0x4000?"仅检测到 MOVIE 开关 · 未观察到录像界面，录像设置未知":null;
+  const rec=(b>>3)&7,play=(b>>6)&7,rate=(b>>9)&7;
+  if(rec>6||play>6||rate>4)return null;
+  const fps=n=>n?rates[n]+" fps":"未知";
+  const base=["未知","FHD","UHD","DCI"][b&3];
+  const output=["未知","4K 转 FHD（原值 1）","原值 0","原值 3"][(b>>12)&3];
+  return "原画幅 "+base+" · 2880 标记"+(b&4?"有效":"未置位")+
+    " · 录制 "+fps(rec)+" · 回放 "+fps(play)+" · 标称码率 "+(rate?[0,50,100,200,400][rate]+" Mbps":"未知")+
+    " · 输出 "+output+" · MOVIE 开关"+(b&0x4000?"开":"关")+" · 界面录像模式";
+}
+function video(a,b,version){
+  if(!Number.isInteger(a)||a<1||a>16||!Number.isInteger(b)||b<0||b>65535)return null;
+  if(a===16){
+    if(!columnRequest({kind:17,a,b,version}))return null;
+    const target=b<4?"原厂":b===4?"OG10":"OG12";
+    return "摄像模式第一列 · 行号 "+b+"（"+target+"）已提交给原厂流程，实际选择和起录待核";
+  }
+  if(a>=12)return movieSettings(b);
+  if(a===10||a===11){
+    if(b>1)return null;
+    return (a===10?"界面 UI":"录制服务")+" 原调用已返回 · 返回值"+(b?"非零":"为零")+"，起录结果未知";
+  }
+  if(a===8||a===9){
+    if(b>2)return null;
+    const who=a===8?"界面 UI":"录制服务";
+    if(!b)return who+" 放行 · 调用原厂录像逻辑，起录结果未知";
+    return who+" 拒绝 · "+(b===1?"混合表":"其他非 4:3 状态不一致");
+  }
+  if(a===7)return b<=1?(b?"进入":"退出")+" 2880×2160 选择状态":null;
+  const code=[b>>4&7,b>>7&7,b>>10&7,b>>13&7];
+  if(a===5||a===6){
+    const [rec,play]=code;
+    if(!rec||!play||rec>4||play>4||rec===play||b!==((rec<<4)|(play<<7)))return null;
+    return "切入 2880 · 提交前界面录制 "+rates[rec]+" fps，回放 "+rates[play]+" fps · "+
+      (a===5?"录放帧率不一致":"原厂同档重提交已返回，仍需核对同步状态");
+  }
+  if(code.includes(7))return null;
+  const mask=b&7,forward=a===2||a===4;
+  const who=(a<3?"界面 UI":"录制服务")+(forward?" 转交机身":" 拒绝");
+  if(forward!==!!(b&8))return null;
+  if(mask!==7){
+    if(forward||code.some(Boolean))return null;
+    const absent=["已加载表","界面","运行状态"].filter((_,i)=>!(mask&(1<<i)));
+    return who+" · 2880 画幅检查未通过，"+absent.join("、")+"未确认为 4:3 · 帧率未读";
+  }
+  const first=code[0];
+  if(forward){
+    if(first<1||first>4||!code.every(n=>n===first))return null;
+    return who+" · 4:3 三项均确认，四项帧率均为 "+rates[first]+" fps · 起录结果未知";
+  }
+  // The observer captures only values reached by the original short-circuit checks.
+  const stop=!first||first>4?0:code.findIndex(n=>n!==first);
+  if(stop<0||code.slice(stop+1).some(Boolean))return null;
+  const got=code[stop],field=rateFields[stop];
+  let reason;
+  if(!got)reason=field+"帧率未读或未知";
+  else if(got>4)reason=field+" "+rates[got]+" fps 超出 2880 允许范围";
+  else reason=field+" "+rates[got]+" fps 与界面录制 "+rates[first]+" fps 不一致";
+  if(stop&&(!got||got>4))reason+="，此前各项 "+rates[first]+" fps";
+  return who+" · 4:3 三项均确认 · "+reason+(stop<3?"，后续项未读":"");
+}
+const wallName=n=>"WALL"+pad(n)+(n>=7&&n<=9?" 玲音":"");
+const wallMode=["关","正片","反相"];
+function wallPreference(value,version){
+  const extra=value>108;
+  if(value<1||value>(version===CURRENT?270:108))return null;
+  const offset=value-(extra?109:1),slots=extra?9:6;
+  const slot=(extra?7:1)+Math.floor(offset/3)%slots;
+  const motion=Math.floor(offset/(slots*3));
+  return wallName(slot)+" · "+wallMode[offset%3]+(version===CURRENT?" · 运动 "+motion:"");
+}
+function detail({kind:k,a,b,version}){
+  const basic=(...words)=>b===0&&a>0&&a<=words.length?words[a-1]:null;
+  const fmt=(t,v)=>v==null?null:t+" · "+v;
+  if(inBox(version)){
+    if(k===12&&a===26)return boot26[b]||null;
+    if(k===19&&a>=1&&a<=3)return fmt(touch26[a],b===1?"按下时条件通过":detail({kind:8,a:3,b}));
+    if(k===5&&(a===9||a===10))
+      return fmt(a===9?"壁纸偏好":"确认壁纸",wallPreference(b,version));
+    if(version===CURRENT&&k===18&&a===10)return fmt("恢复壁纸偏好",wallPreference(b,version));
+    if(version===CURRENT&&k===18&&a===7){
+      const slot=(b>>>2)+1,mode=b&3;
+      if(slot>15||!mode||mode>2)return null;
+      return "肩屏普通刷新返回零 · "+wallName(slot)+" · "+wallMode[mode]+"，实际显示待核";
+    }
+    if(k===5&&a===8&&(b>>>8)===0x80d)return fmt("触拍选项已写入内存，仍可取消",touch26[b&255]);
+    if(k===5&&a===8&&(b>>>8)>=0x830&&(b>>>8)<=0x835){
+      const index=(b>>>8)-0x830,value=b&255;
+      if(value>=[version===CURRENT?15:6,6,5,5,4,4][index])return null;
+      return ["壁纸库","壁纸运动","仪表盘","日期戳","红晕","泛光"][index]+" · "+(index===0?wallName(value+1):"选项 "+value);
+    }
+    if(k===8&&a===2&&b===10)return "触拍 T10 · 已发出快门请求，待核对成片";
+    if(k===8&&a===2&&b===11)return "触拍 T11 · TEST 已观察到合焦";
+  }
+  if(k===2)return a===0&&b===0?"首次观察到应用 UI 活动":null;
+  if(k===3)return basic("电源环 OFF 事件","物理关机标志已置位","待进入关机模式");
+  if(k===4)return basic("已进入关机肩屏更新","关机肩屏更新返回零","关机肩屏更新返回非零");
+  if(k===5){
+    if(a<=2)return basic("菜单打开","菜单关闭");
+    if(a===7)return fmt("调用取消恢复",[null,"主列表","Fn","Q 菜单"][b]);
+    const t=({3:"打开列表",4:"试选",5:"OK 存储请求",6:"RIGHT 存储请求",8:"已存 RAM，仍可能取消"})[a];
+    if(!t||b===MAX)return null;
+    const group=b>>>8,info=menuGroups[group],value=b&255;
+    if(inBox(version)&&group===0x80d)return fmt("触拍 · "+t,touch26[value]);
+    if(inBox(version)&&group===0x7d9&&value>=13&&value<=51)
+      return fmt("CUSTOM · "+t,lutName(value,version));
+    if(group===0x7D9&&a>=3&&a<=6&&value>=0x91&&value<=0x93)
+      return "CUSTOM 快捷项 · "+t+" · "+filmCards[value-0x91][0]+"（0x7D9 / 0x"+value.toString(16)+"）";
+    if(!info||value>info[1]||group===0x7D9&&value===3)return null;
+    if((group===0x451||group===0x454)&&value>=32&&value<=34)
+      return info[0]+" · "+t+" · 选项 "+value+"（"+filmCards[value-32][0]+"，0x"+group.toString(16)+" / 0x"+value.toString(16)+"）";
+    if(group===0x82F)return info[0]+" · "+(a===8?"实际应用":a===4?"请求":t)+" · "+(50+25*value)+"%";
+    return info[0]+" · "+t+" · 选项 "+value;
+  }
+  if(k===6){
+    if(a===1)return fmt("胶片预览光标",!b?"未选扩展预览":b>=32&&b<=34?b:null);
+    if(a===2)return fmt("CUSTOM",lutName(b,version));
+    if(a===3)return fmt("扩展胶片",!b?"关":b>=32&&b<=37?b:null);
+    if(a===4||a===5)return fmt(a===4?"静态 LUT 路由":"取景 LUT 路由",b<=6?b?"内部模式 "+b:"原路径":null);
+    if(a===6||a===7)return fmt(a===6?"已填颜色矩阵":"已填色调曲线",b>=1&&b<=4?"内部模式 "+b:null);
+    if(a===8||a===9)return fmt((a===8?"ID4":"ID5")+" 已返回表指针",tableSources[b]);
+    if((a===11||a===12)&&b<2048&&(b&3)!==3&&(b&12)!==12&&(b&48)){
+      const name=["","RA","FC","W+"][(b>>4)&3],mode=b&3;
+      const value=a===11?(b>>6)&7:b>>6;
+      if(!value||value>(a===11?[4,5,7]:[14,14,31])[mode])return null;
+      const label=a===12&&({18:"已返回预览表",23:"取景启用",27:"已选预览表",29:"收到取表请求",31:"旧请求失效"})[value];
+      return name+" · "+["SAFE","A","B"][mode]+" · "+(label||(a===11?"光标阶段 ":"取景阶段 ")+value);
+    }
+  }
+  if(k===7){
+    const t=[null,"请求读表","读取返回成功","读取返回失败","发布 RAM 表","发布 SD 表"][a];
+    if(!t||!b||a===4&&(b<4||b>8))return null;
+    return fmt(t,b===35?"胶片 USER .CUBE":lutName(b,version));
+  }
+  if(k===8){
+    if(a===1)return fmt("AF",["无","搜索","锁定"][b]);
+    if(a===2)return fmt("触摸",[null,"轻触","搜索","未证实","取消","超时","过期","重复","条件拦截","匹配","已发请求","仅观察"][b]);
+    if(a===3&&Number.isInteger(b)&&b>=12&&b<=23)
+      return fmt("触拍 T"+b,["实体键仍按下","非静态单拍或界面切换","非 AF-S","画幅不符","后屏状态不符","相机或写卡忙","触摸状态或触点已变","触点超出范围","焦框原本就在触点","焦框位置或移动时机不符","有其他界面事件","合焦状态已变"][b-12]);
+  }
+  if(k===9)return basic("观察到半按屏","观察到快门屏","返回取景屏","触摸发出拍摄请求");
+  if(k===10){
+    if(a===1)return fmt("进入 HDF",[null,"弱","标准","强"][b]);
+    if(a===2)return fmt("HDF 返回",[null,"送达并恢复","负清晰度","不支持","无窗口","忙","增益异常","窗口变化"][b]);
+  }
+  if(k===11){
+    if(a===8)return [50,75,100,125,150].includes(b)?"保存返回时 LUT 强度 · "+b+"%":null;
+    if(a===7)return fmt("本地保存任务类型",[null,"0 → 0","0 → 2","2 → 0"][b]);
+    if(a===6){
+      const why=[null,"无拍摄任务","无介质参数","不支持的文件组件","类型 0（0.14 起为缺当前路径）","其他任务类型",
+        "回放或非拍摄环境","电脑传输路径","命名或卡槽路由证据不足","任务条件变化","保存请求被拒绝","缺少返回状态",
+        "保存状态报错","介质模式未通过 GP 筛选，照片保存结果另核","DCF 路径无效","同号组件已记录","前端忙","去重区间已满","GP 队列拒收"][b];
+      return why?"GP 跳过 · WHY"+pad(b)+" · "+why:null;
+    }
+    const t=[null,"文件提交","保存返回成功","保存返回拒绝","介质状态出错","状态缺失"][a];
+    return t?fmt(t,[null,"JPG","RAF"][b]):null;
+  }
+  if(k===12){
+    if(a===5)return fmt("首个成功组件",b===MAX?"路由未知":["卡 A","卡 B","镜像","分流"][b]);
+    return basic("GP 队列拒收","DCF 无法识别","介质路径不支持","前端忙");
+  }
+  if(k===17)return video(a,b,version);
+  if(k===18){
+    const valid=a===1?b>=1&&b<=6:a===2?b<3:a===3||a===5||a===11?b<2:
+      a===4?b<4:a===6?b<=6:a===7?b<24&&[1,2].includes(b&3):
+      a===8?b===0||((b&0x80000001)===1&&((b>>>1)&2047)<=1024):
+      a===10&&b>=1&&b<=108;
+    return valid?"肩屏记录 · "+a+" / "+b:null;
+  }
+  return null;
+}
+function provenExit(r){return r.kind===4&&r.a>=1&&r.a<=3&&r.b===0}
+function outcome(rows){
+  let state=1,resumed=false;
+  for(const r of rows){
+    if(r.kind===3){if(state===3)resumed=true;state=2}
+    else if(r.kind===4)state=provenExit(r)?3:4;
+    else if(state!==1){resumed=true;state=1}
+  }
+  return {state,resumed};
+}
+function analyze(data){
+  const files=data.items;
+  // GFXBOX continues numbering between releases, but one session
+  // cannot switch version. Never join an old GFXLOG with GFXBOX.
+  const seenVersions=new Map();
+  if(files.some(f=>{
+    const k=f.origin+"/"+f.session;
+    const old=seenVersions.get(k);
+    seenVersions.set(k,f.version);
+    return old&&old!==f.version;
+  })||new Set(files.map(f=>inBox(f.version))).size>1){
+    issue(data,"同批版本冲突，或混入旧 GFXLOG。请分开读取。");
+    data.groups=[];data.mixed=true;data.incomplete=true;data.partial=true;
+    data.gp.match=0;data.gp.conflict=0;data.gp.unmatched=0;return data;
+  }
+  const srcSet=new Set(files.map(f=>f.origin));
+  const byNo=indexBy(files,f=>f.id);
+  const sessions=indexBy(files,f=>f.origin+"/"+f.session);
+  data.mixed=srcSet.size>1;
+  if(data.mixed)issue(data,"存在相机和模拟两种 BB 来源，已分开显示");
+  const ordered=[...byNo.keys()].sort((a,b)=>a-b);
+  if(ordered[0]>1)issue(data,"选择范围没有从第一块开始，较早批次未知");
+  if(ordered.some((n,i)=>i&&n!==ordered[i-1]+1))issue(data,"BB 块号有缺口，无法证明批次关系");
+  const groups=[];
+  for(const pages of sessions.values()){
+    const first=pages[0],id=first.session;
+    const s={id,origin:first.origin,pages,flags:[],rows:[],last:null,stage:null,action:null,prior:null,lost:0};
+    const flag=t=>unique(s.flags,t);
+    let beat=null,previousGP=0;
+    let ambiguous=false,prev=null,lastID=id-1;
+    if(pages.length>256){flag("单次开机超过 256 块");ambiguous=true}
+    if(first.id!==id){flag("缺少本批首块");ambiguous=true}
+    else if(first.reason&&pages.length>1){flag("首块不完整，无法确认续块归属");ambiguous=true}
+    // A 0.15.03 CREATE interrupted before WRITE may leave an empty file.
+    // Count it only between verified consecutive events. Never infer a
+    // retry from missing files, other origins, duplicates or damaged data.
+    let skipped=0;
+    for(const f of pages){
+      if(f.id>lastID+1&&prev?.ok&&!ambiguous&&!data.mixed&&!f.reason&&
+         !data.duplicates.has("BB"+f.id)){
+        let holes=f.id-lastID-1;
+        if(holes<=2&&skipped+holes<=7&&Array.from({length:holes},(_,i)=>lastID+1+i)
+           .every(n=>data.emptyBB.has(n)&&!data.duplicates.has("BB"+n))){
+          if(f.rows[0].seq===prev.seq+1){
+            skipped+=holes;
+            flag("空块前后事件序号连续，保留后续可读事件，空块原因待核对");
+          }else{
+            flag("空块前后序号不连续，无法确认续写");ambiguous=true;
+          }
+        }
+      }
+      const offset=f.id-id-skipped;
+      if(offset&&(f.rows[0].seq<offset+2||f.rows[0].seq>offset*LIMIT.count+1)){
+        flag("续块首个序号超出可能范围");ambiguous=true;
+      }
+      if(data.duplicates.has("BB"+f.id)){flag("同一文件号有多份，暂停阶段判断");ambiguous=true}
+      if(f.id>lastID+1)flag("本次会话块号有缺口");
+      lastID=f.id;
+      if(f.reason)flag("记录块不完整，缺损行不参与阶段判断");
+      if(f.id===id&&!f.reason)s.prior=f.rows[1];
+      for(const r of f.rows){
+        r.ok=!f.reason;
+        r.order=f.order;
+        r.desc=describe(r);
+        if(!r.desc){
+          flag("存在未识别的事件参数，已隐藏详情");
+          r.desc="参数未知";r.ok=false;
+        }
+        if(r.kind===13){
+          const span=beat===null?null:elapsed(r.tick,beat);
+          if(span!==null&&span<6000){flag("相邻心跳不足 60 秒，核对批次");r.ok=false}
+          beat=r.tick;
+        }
+        if(r.kind===15){
+          if(r.a<=previousGP){s.gpReused=true;flag("同一次开机的 GP 引用序号重复或回退，暂停对应")}
+          previousGP=r.a;
+        }
+        r.delta=null;
+        if((!prev&&r.seq!==1)||(prev&&r.seq!==prev.seq+1)){
+          flag(prev&&r.seq<=prev.seq?"事件序号重复或回退":"事件序号有缺口");
+          if(prev&&r.seq<=prev.seq)ambiguous=true;
+        }
+        if(prev){
+          const dt=elapsed(r.tick,prev.tick);
+          if(dt===null){
+            flag("计时逆序或跨度过大，异常行不作阶段判断");r.ok=false;
+          }else if(r.ok&&prev.ok&&prev.seq+1===r.seq&&prev.id+1>=r.id){
+            r.delta=dt;
+            if(r.tick<prev.tick)r.desc+=" · 计时回绕";
+          }
+        }
+        if(prev&&r.lost<prev.lost){flag("累计丢失计数回退");ambiguous=true}
+        if(r.kind===4&&!provenExit(r))flag("退出阶段未获支持，无法确认结束");
+        // A syntactically valid tag after an impossible event cannot certify an exit.
+        if(r.kind===4&&(s.flags.length||r.lost)){r.ok=false;r.delta=null}
+        if(!f.reason)s.lost=Math.max(s.lost,r.lost);
+        s.rows.push(r);
+        prev=r;
+      }
+    }
+    if(s.lost)flag("存在丢事件，累计值按已读最大值列出");
+    s.end=lastID;
+    s.ambiguous=ambiguous;
+    groups.push(s);
+  }
+  groups.sort((a,b)=>a.id-b.id||a.origin.localeCompare(b.origin));
+  let far=null;
+  for(const s of groups){
+    if(far&&s.id<=far.end){
+      for(const t of [far,s]){
+        t.ambiguous=true;unique(t.flags,"批次编号或块范围交叉，可能来自不同卡");
+      }
+    }
+    if(!far||s.end>far.end)far=s;
+    for(const f of s.pages)f.group=s;
+  }
+  const gps=indexBy(data.gp.rows,gpKey);
+  const refs=indexBy(groups.flatMap(s=>s.rows.filter(r=>r.kind===15)),gpKey);
+  data.gp.match=0;data.gp.conflict=0;data.gp.unmatched=0;
+  for(const s of groups){
+    if(s.ambiguous||!s.prior?.ok)s.prior=null;
+    for(const r of s.rows){
+      if(s.ambiguous){r.ok=false;r.delta=null}
+      if(!r.ok)continue;
+      if(r.kind===15){
+        const k=gpKey(r),found=gps.get(k)||[];
+        if(s.gpReused||found.length>1||refs.get(k).length>1){
+          r.desc+=" · 多解，暂停对应";data.gp.conflict++;
+        }else if(found.length===1){
+          r.ref=found[0].kind;data.gp.match++;
+        }else {r.desc+=" · 没有同源对应行";data.gp.unmatched++}
+      }
+      s.last=r;
+      if(![13,14,15].includes(r.kind))s.stage=r;
+      if((r.kind>=3&&r.kind<=12)||r.kind===17)s.action=r;
+    }
+    s.out=outcome(s.rows.filter(r=>r.ok));
+    if(s.out.resumed)unique(s.flags,"关机或退出记录后又有活动，不推断终止");
+    if(s.flags.length)s.out.state=4;
+  }
+  for(const s of groups){
+    const p=s.prior;
+    if(!p)continue;
+    if(p.b===4)unique(s.flags,"开机时未能核实受检旧块，记录原因未知");
+    const f=byNo.get(p.a)?.[0];
+    if(!p.a){
+      if(p.b===0&&s.id!==1)unique(s.flags,"未见旧块与当前文件范围不一致");
+      continue;
+    }
+    if(!f){unique(s.flags,"受检旧块未在本批中完整读到");continue}
+    if(f.origin!==s.origin||f.reason||f.group.ambiguous||f.group.end!==p.a||p.a+1!==s.id||
+       f.group.flags.length||outcome(f.rows).state!==p.b||p.b===4){
+      unique(s.flags,"旧块缺损、顺序存疑或与开机检查不一致");
+      continue;
+    }
+    s.cross=f.group;
+  }
+  data.incomplete=data.partial||groups.some(s=>s.flags.length);
+  data.groups=groups.reverse();
+  return data;
+}
+function title(s){return origin(s.origin)+" · S"+pad(s.id,6)+(inBox(s.pages[0]?.version)?" · "+s.pages[0].version:"")}
+function stageView(s){
+  const idle=s.last?.kind===13;
+  const row=idle?s.action:s.stage;
+  return {name:idle?"最近可信操作":"最后可信阶段",row,
+    text:row?eventLabel(row)+" · "+row.desc:idle?"未见可信操作":"未知",
+    note:row?time(row.tick)+" · "+block(row.id)+" #"+row.seq:
+      idle?"心跳仅表示后台曾经活动":"未取得可用的完整页"};
+}
+function scopeText(d){
+  const text=[];
+  if(!d.groups.length){
+    if(!d.gp.rows.length&&!d.seen.size)text.push("所选范围没有可用日志。");
+    if(d.markers.has("ENABLE.TXT"))text.push("选入了 GP 标记 ENABLE.TXT。");
+    if(d.markers.has("BLACKBOX.TXT"))text.push("选入了 BB 标记 BLACKBOX.TXT。");
+    if(d.markers.size)text.push("只识别标记名称，无法确认内容或实际启用状态。");
+    text.push("0.08.00 只支持 GP。若启动即黑屏且没有本次记录，首次写入前的经过和原因未知。");
+  }else if(!d.demo){
+    text.push("若本次没有新文件，最近可读批次也无法说明本次启动经过。");
+  }
+  if(!d.demo)text.push("GP、BB 日志目标均为逻辑卡 A，照片可以另存卡 B。");
+  return text.join("");
+}
+// Keep independent readings visible even with an old empty BB page. Missing
+// events, associations, and outcomes are never inferred from a partial set.
+function sampleReadings(rows,uncertain){
+  const samples=new Map();
+  for(const r of rows)if(videoSample(r))samples.set(r.a,r);
+  if(!samples.size)return "";
+  const latest=[...samples.values()].sort((a,b)=>a.seq-b.seq);
+  const marks=latest.map(r=>eventLabel(r)+" #"+r.seq).join("、");
+  const focus=samples.get(14)||latest.at(-1);
+  return (uncertain?"记录待核对，仅列可读采样。":"")+"各项最近记录为"+marks+"。"+
+    eventLabel(focus)+" #"+focus.seq+"（"+time(focus.tick)+"）"+focus.desc+"。"+
+    "各项可能来自不同操作，按键与界面状态无法确认起录。";
+}
+function partialSaveReadings(rows){
+  const pair=rows.findLast(r=>r.kind===11&&r.a===7);
+  const skipped=rows.findLast(r=>r.kind===11&&r.a===6);
+  const refs=rows.filter(r=>r.kind===15).length;
+  if(!pair&&!skipped&&!refs)return "";
+  const entries=[pair,skipped].filter(Boolean).sort((a,b)=>a.seq-b.seq).map(r=>"#"+r.seq+" "+r.desc);
+  if(refs)entries.push("GP 入队引用 "+refs+" 条");
+  return "本批可读的保存记录包括"+entries.join("、")+"。各项独立，GP 写出及照片保存结果待核。";
+}
+function startupSummary(rows){
+  const boot=rows.filter(r=>inBox(r.version)&&r.kind===12&&r.a===26);
+  if(!boot.length)return "";
+  const result=[];
+  for(const [x,y,title] of [[1,2,"后台任务至静态取景界面"],[4,5,"首次读取壁纸"]]){
+    const a=boot.find(r=>r.b===x),b=boot.find(r=>r.b===y);
+    if(!a||!b||a.seq>=b.seq)continue;
+    const dt=elapsed(b.tick,a.tick);
+    if(dt!==null)result.push(title+" "+dt*10+" 毫秒");
+  }
+  return result.length?result.join("，")+"。仅含程序运行后的时段。":"";
+}
+function fieldEvidence(rows,uncertain){
+  const samples=sampleReadings(rows,uncertain);
+  const requested=rows.findLastIndex(columnRequest);
+  const request=requested<0?"":"摄像模式请求 #"+rows[requested].seq+"（"+time(rows[requested].tick)+"）"+rows[requested].desc+"。";
+  if(uncertain)return request+samples+partialSaveReadings(rows);
+  if(!rows.length)return "";
+  if(rows.every(r=>[1,2,13,14].includes(r.kind)))
+    return "仅见启动、应用活动或后台记录，未见后续操作证据。";
+  let filter=-1,hdf=-1,videoMenu=-1,shutter=-1,save=-1;
+  const tables=new Map();
+  rows.forEach((r,i)=>{
+    if(r.kind===5&&[4,5,6,8].includes(r.a)){
+      const group=r.b>>>8;
+      if([0x451,0x454,0x7D9,0x82F].includes(group))filter=i;
+      if(group===0x80E)hdf=i;
+      if(group===0x81F)videoMenu=i;
+    }
+    if(r.kind===6&&r.a<=3&&r.b)filter=i;
+    if(filter===i||(r.kind===6&&r.a<=3)||(r.kind===5&&r.a===7))tables.clear();
+    if(tableReturn(r))tables.set(r.a,r);
+    if(r.kind===9&&r.a!==3)shutter=i;
+    if(r.kind===11&&r.a<=5)save=i;
+  });
+  const lines=[];
+  if(filter>=0){
+    const after=rows.slice(filter+1),routes=after.filter(r=>r.kind===6&&r.a>=4&&r.a<=7);
+    const route=a=>{const r=routes.filter(r=>r.a===a).at(-1);return !r?"未见记录":r.b?"内部模式 "+r.b:"原路径"};
+    if(after.some(r=>r.kind===5&&r.a===7))lines.push("滤镜记录后出现取消恢复，需核实最终选项。");
+    else if(!routes.length)lines.push("可见滤镜选项或状态，之后未见取景路由、静态路由或颜色处理记录。成像效果待核。");
+    else lines.push("滤镜记录之后，取景路由为「"+route(5)+"」，静态路由为「"+route(4)+"」。实际成像效果待核。");
+  }
+  const lastLut=rows.findLast(r=>r.kind===7);
+  if(lastLut&&filmCards[lastLut.b-10])
+    lines.push("最近 LUT 记录 "+time(lastLut.tick)+" · "+lastLut.desc+"。预览和成片效果待核。");
+  if(tables.size){
+    for(const r of tables.values())lines.push(time(r.tick)+" "+eventLabel(r)+" "+r.desc+"。");
+    lines.push("表指针已返回，预览和成片效果待核。");
+  }
+  if(hdf>=0){
+    const latest=rows.slice(hdf+1).filter(r=>r.kind===10).at(-1);
+    if(!latest)lines.push("HDF 菜单操作后未见 HDF 处理记录。");
+    else if(latest.a===1)lines.push("可见 HDF 处理入口，未见后续返回记录。");
+    else lines.push("最近一次 "+latest.desc+"。实际处理效果待核。");
+  }
+  const adjustment=rows.findLastIndex(rateSetting),selection=rows.findLastIndex(sizeChange);
+  if(request)lines.push(request);
+  if(selection>=0)lines.push("最近画幅选择 "+time(rows[selection].tick)+" · "+rows[selection].desc+"。");
+  if(samples)lines.push(samples);
+  const sinceChange=rows.slice(Math.max(videoMenu,adjustment,selection,requested)+1);
+  const decision=sinceChange.findLast(videoDecision),returned=sinceChange.findLast(videoReturn);
+  if(decision){
+    if(decision!==rows.filter(r=>(r.kind>=3&&r.kind<=12)||r.kind===17).at(-1))
+      lines.push("最近"+eventLabel(decision)+" "+time(decision.tick)+" · "+decision.desc+"。");
+    lines.push(ordinaryVideo(decision)?"普通录像请求本身未记录具体画幅、编码和码率，起录与文件另核。":
+      "本条为 2880 请求分支，实录画幅和 4K60 菜单可用性需另核。");
+  }else if(returned)lines.push("可见原厂调用返回，未见同段放行或拒绝判断。");
+  else if(requested>Math.max(videoMenu,selection,adjustment))lines.push("提交后未见新的起录请求判断。");
+  else if(adjustment>Math.max(videoMenu,selection))lines.push("已观察到切换画幅时的录放帧率差异，尚未见新的起录请求记录。");
+  else if(selection>videoMenu)lines.push("画幅变化后未见新的起录请求记录，起停结果待核。");
+  else if(samples)lines.push("这一段未见起录请求判断，需核对录像计时和视频文件。");
+  else if(videoMenu>=0)lines.push("画幅菜单操作可见。录像启动结果、实录画幅及帧率选项未记录。");
+  if(returned&&(!decision||returned.seq>decision.seq))
+    lines.push("最近原厂调用返回 "+time(returned.tick)+" · "+returned.desc+"。");
+  if(shutter>save)lines.push("最近的快门屏幕或请求之后未见文件提交与保存返回记录。");
+  const level=rows.filter(r=>r.kind===11&&r.a===8).at(-1);
+  if(level)lines.push("最近一次"+level.desc+"，仅为设置读数。");
+  const skipped=rows.filter(r=>r.kind===11&&r.a===6).at(-1);
+  if(skipped)lines.push("本次记录过「"+skipped.desc+"」。每个原因只报一次，双格式同号组件可能正常去重。");
+  const rejected=rows.filter(r=>r.kind===12&&r.a<=4).at(-1);
+  if(rejected)lines.push("记录到「"+rejected.desc+"」。这是 GP 观察路径的状态，照片保存结果请单独核实。");
+  return startupSummary(rows)+lines.join("");
+}
+function inspect(data,s,confirmed=false){
+  const allow=confirmed&&!data.incomplete;
+  const p=s.prior, hints=[...s.flags];
+  let previous=p?priorName[p.b]:"缺失或不可信";
+  let prior="未得到可用的开机检查，上一轮状态未知。";
+  if(p){
+    const ref=p.a?"受检块 "+block(p.a)+" ":"";
+    if(p.b===0)prior=s.id===1?"本次查找范围内未见旧块，只表示首次可见。":"本次查找未见旧块，与当前编号不一致。";
+    else if(p.b===4)prior=ref+"本次启动未能可靠判断旧记录。";
+    else if(s.cross&&allow){
+      const words=["","上次未见正常结束，原因未知","收到关机请求，退出未确认","可见应用退出阶段，断电未确认"];
+      prior=ref+"已与 "+title(s.cross)+" 的末块互证。"+words[p.b]+"。仅指该可读批次，未确认紧邻本次。";
+    }else{
+      const tag=p.b===1?"未见正常结束，原因未知":previous;
+      prior=ref+"开机检查标记为「"+tag+"」。当前选择无法独立确认前一次开机。";
+      if(!s.cross||s.flags.length)previous="旧块状态未知";
+    }
+    if(s.flags.length||data.incomplete)previous+=" · 待核";
+  }
+  const uncertain=s.flags.length>0||data.partial||(!confirmed&&s.pages.length>1);
+  const rows=s.rows.filter(r=>r.ok);
+  const request=rows.some(r=>r.kind===3);
+  let state="仅见活动",meaning="当前可读范围未见结束证据，原因未知。",tone="info";
+  if(uncertain){
+    state=s.ambiguous?"批次不明":"记录待核对";tone="warn";
+    meaning="时间线仅供检查，无法判断本批如何结束。";
+    if(request)meaning+=" 可读行中有关机请求。";
+    if(rows.some(provenExit))meaning+=" 可读行中有应用退出阶段。";
+    if(!confirmed&&s.pages.length>1)hints.push("跨文件暂按批次字段排列，请核实同一卡与完整备份。");
+    if(data.partial&&!s.flags.length)hints.push("其他文件或选择范围存在异常，已暂停结束判断。");
+  }else if(s.out.state===3){
+    state="已到退出阶段";meaning="已记录可观察的应用退出点，断电结果未知。";tone="good";
+  }else if(s.out.state===2){
+    state="收到关机请求";meaning="没有更晚的退出证据，未确认关机结果。";tone="warn";
+  }
+  if(s.out.resumed&&!s.ambiguous){state="请求后仍有活动";meaning="后续记录与终止推断不符，请检查顺序和当时操作。";tone="warn"}
+  return {previous,prior,hints,state,meaning,tone,uncertain,observed:fieldEvidence(rows,uncertain)};
+}
+function gps(data,confirmed){
+  const g=data.gp;
+  return "相机标记 "+g.CAMERA+" 行，模拟 "+g.SIM+" 行。JPG "+g.JPG+"，RAF "+g.RAF+"。"+
+    (g.B?"照片路由为卡 B 的记录 "+g.B+" 行。":"")+
+    (g.bad?"隔离 "+g.bad+" 份 GP。":"")+(g.loss?"有行报告漏记或写入未确认。":"")+
+    (canGP(data,confirmed)?"唯一候选 "+g.match+" 组。":"暂停跨文件对应，先核实本批完整性。")+
+    "多解 "+g.conflict+"，未匹配引用 "+g.unmatched+"。";
+}
+function canGP(d,confirmed){
+  return confirmed&&!d.incomplete&&!d.gp.bad&&!(d.gp.CAMERA&&d.gp.SIM);
+}
+function description(d,r,confirmed){
+  return r.desc+(r.ref?(canGP(d,confirmed)?" · "+r.ref+" 候选":" · 对应待核"):"");
+}
+function notes(d){
+  const all=Array.from(d.issues,([text,n])=>text+(n>1?" × "+n:""));
+  if(d.badBlocks.size)all.push("需复核的记录块 "+Array.from(d.badBlocks).slice(0,8).map(block).join("、")+
+    (d.badBlocks.size>8?" 等 "+d.badBlocks.size+" 块":""));
+  if(d.gp.conflict)all.push("GP 引用存在多解，不猜测对应关系");
+  if(d.gp.CAMERA&&d.gp.SIM)all.push("GP 含多种来源，暂停跨文件对应");
+  if(d.ignored>d.markers.size)all.push("忽略非目标文件或子目录项 "+(d.ignored-d.markers.size)+" 个");
+  return all;
+}
+function sourceText(d){
+  return d.demo?"内置模拟示例 · 所有事件均为合成数据。退出阶段仅作说明，真实关机末期可能只留在内存。":
+   d.simulated?"模拟器输出 · 由操作者标记，CAMERA 也是模拟结果。":
+   "来源来自日志字段。CAMERA 仅为相机标记，不能单凭文件证明真机来源。SIM 为模拟。批次号按数值排列，非日历顺序。";
+}
+function report(d,confirmed=false,selected=0){
+  const lines=["GFX PRO 黑匣子诊断 · 查看器 "+VIEWER+" / 机身格式 "+(d.mixed?"混合":[...new Set(d.items.map(f=>f.version))].join("、")||VERSION),
+    sourceText(d),...[scopeText(d)].filter(Boolean),"本批 "+d.groups.length+" 组，"+d.count+" 条可读正文（含待核）。",
+    d.demo?"合成批次":confirmed?"操作者声明同一卡、同一完整备份。":"未确认同卡完整备份，暂停相邻判断。",
+    "未见结束记录的原因未知。关机请求、肩屏更新及页尾均不能证明断电成功。",
+    ...notes(d),"GP 0.08.00 独立参考 · "+gps(d,confirmed)];
+  if(!d.groups.length)lines.push("未读到 BB 开机批次。");
+  const focus=d.groups[selected]||d.groups[0];
+  const print=focus?[focus,...d.groups.filter(s=>s!==focus).slice(0,31)]:[];
+  if(print.length<d.groups.length)lines.push("仅列当前查看批次和编号最大的其他 31 批。其余 "+(d.groups.length-print.length)+" 批请另选后导出。");
+  for(const s of print){
+    const m=inspect(d,s,confirmed),last=s.last,stage=stageView(s);
+    lines.push("",title(s)+" · "+m.state+" · "+s.pages.length+" 块 / "+s.rows.length+" 行",
+      m.meaning,"开机检查　"+m.previous+"。"+m.prior,
+      "累计丢失最大值　"+(last?s.lost:"未知")+"。零值无法排除尾部未落盘。",
+      stage.name+"　"+stage.text+(stage.row?" · "+stage.note:""),
+      "最后可信事件　"+(last?eventLabel(last)+" · "+time(last.tick)+" · 距前一条 "+gap(last.delta):"未知"),
+      ...(m.observed?[m.observed]:[]),
+      ...m.hints.map(h=>"待核　"+h));
+    if(s.rows.length>6)lines.push("以下仅列末 6 条可读行。");
+    for(const r of s.rows.slice(-6)){
+      lines.push((r.ok?"":"待核 ")+block(r.id)+" #"+r.seq+" "+time(r.tick)+" "+eventLabel(r)+" · "+description(d,r,confirmed));
+    }
+  }
+  return lines.join("\r\n")+"\r\n";
+}
+function mock(name,text){
+  const bytes=new TextEncoder().encode(text);
+  return {name,size:bytes.length,slice(a,b){return {arrayBuffer:()=>bytes.slice(a,b).buffer}}};
+}
+function example(){
+  function page(session,id,start,rows){
+    const data=rows.map(([tick,kind,a=0,b=0],i)=>[VERSION,"SIM",session,id,rows.length,start+i,tick,kind,a,b,0]);
+    const foot=data.at(-1).slice();
+    foot.splice(7,3,16,0,0);
+    return mock("BB"+pad(id,6)+".CSV",[HEADER,...data.map(r=>r.join(",")),foot.join(","),""].join("\r\n"));
+  }
+  return [page(1,1,1,[[27,1],[27,14],[807,3,1],[808,4,1],[810,4,2]]),
+    page(2,2,1,[[20,1],[20,14,1,3],[35,2]]),
+    page(3,3,1,[[21,1],[21,14,2,1],[330,9,1],[517,3,1]]),
+    page(4,4,1,[[260,1],[260,14,3,2],[260,5,1],[321,6,2,6],[366,7,2,6],[421,5,2],[472,8,1,2],[511,9,2]]),
+    page(4,5,9,[[610,11,2,1],[610,15,1],[6610,13],[12610,13]]),
+    mock("GP000001.CSV",PHOTO+"\r\n0.08.00,SIM,1,0,610,100,41,JPG,A,6,SD,0,0,0,DSCF0041.JPG,0\r\n")];
+}
+return Object.freeze({load,inspect,report,example,mock,notes,gps,canGP,description,sourceText,title,origin,stageView,scopeText,video,videoRefusal,
+  VERSION,VIEWER,inBox,HEADER,PHOTO,LIMIT,labels,eventLabel,time,gap,block,Cancelled});
+})();
+</script>
+<script id="ui">
+"use strict";
+(()=>{
+const $=id=>document.getElementById(id),c=BB;
+let current=null,token=0,selected=0,page=0;
+const PAGE=32;
+const confirmed=()=>!!current&&(current.demo||$("confirm").checked);
+const words=(id,str)=>{$(id).textContent=str};
+function node(parent,tag,text,cls=""){
+  const n=document.createElement(tag);n.textContent=text;n.className=cls;parent.append(n);return n;
+}
+function message(text,style="dim"){words("message",text);$("message").className=style}
+function reset(){
+  token++;current=null;selected=page=0;
+  $("confirm").checked=$("simulated").checked=false;
+  $("results").hidden=true;$("start").hidden=false;
+  $("files").value=$("directory").value="";
+  $("save").disabled=$("reset").disabled=true;
+  for(const id of ["batch","hints","timeline","issues"])$(id).replaceChildren();
+  message("还没有载入记录。无需连接相机。");
+}
+function renderPage(){
+  const s=current.groups[selected],group=$("timeline");
+  group.replaceChildren();
+  const top=page*PAGE,end=Math.min(top+PAGE,s.rows.length);
+  words("range",String(top+1)+"–"+end+" / "+s.rows.length+" 条 · 10 毫秒计时");
+  const head=node(group,"li","","head");
+  for(const word of ["序号","开机计时","间隔","阶段","观察点与记录块"])node(head,"span",word);
+  for(const r of s.rows.slice(top,end)){
+    const li=node(group,"li","");
+    node(li,"span","#"+r.seq,"num");
+    node(li,"span",c.time(r.tick),"clock");
+    node(li,"span",c.gap(r.delta),"dim");
+    const warn=!r.ok||[3,4].includes(r.kind)||c.videoRefusal(r)||(r.kind===7&&r.a===3);
+    node(li,"strong",c.eventLabel(r),"event "+(warn?"warn":r.kind===13?"dim":"info"));
+    const desc=node(li,"span",c.description(current,r,confirmed()),"desc");
+    node(desc,"small","　"+c.block(r.id)+(r.lost?" · 丢失累计 "+r.lost:"")+(r.ok?"":" · 待核，不作结论"),r.ok?"dim":"warn");
+  }
+  $("earlier").disabled=page===0;$("later").disabled=end===s.rows.length;
+  words("page","第 "+(page+1)+" / "+Math.ceil(s.rows.length/PAGE)+" 页");
+}
+function displaySession(change=true){
+  const s=current.groups[selected];if(!s)return;
+  const m=c.inspect(current,s,confirmed()),stage=c.stageView(s),r=s.last;
+  $("batch").value=String(selected);
+  $("prev").disabled=selected===0;$("next").disabled=selected===current.groups.length-1;
+  words("state",m.state);$("state").className=m.tone;
+  words("source",(current.simulated?"模拟器 · ":"")+c.title(s));$("source").className="tag "+(s.origin==="SIM"||current.simulated?"info":"");
+  words("meaning",m.meaning);
+  words("stageLabel",stage.name);words("stage",stage.text);words("stageAt",stage.note);
+  words("interval",r?c.gap(r.delta):"未知");
+  words("duration",r?"末条可信事件 "+c.eventLabel(r)+" · "+c.time(r.tick):"没有可信的时间间隔");
+  words("previous",m.previous);
+  words("loss",r?"丢失累计最大值 "+s.lost+" · 零值不排除未写入":"丢失计数未知");
+  words("prior",m.prior);
+  words("observed",m.observed);$("observed").hidden=!m.observed;
+  $("hints").replaceChildren();
+  for(const h of m.hints)node($("hints"),"li",h);
+  $("hints").hidden=!m.hints.length;
+  if(change)page=Math.floor((s.rows.length-1)/PAGE);
+  renderPage();
+}
+function refresh(){
+  const d=current;if(!d)return;
+  const ok=confirmed();
+  words("uncertain",d.groups.filter(s=>c.inspect(d,s,ok).uncertain).length);
+  words("gpStatus",c.gps(d,ok));
+  displaySession(false);
+}
+function display(d){
+  current=d;selected=page=0;
+  const n=d.groups.length;
+  $("results").hidden=false;$("start").hidden=true;
+  words("originText",c.sourceText(d));
+  words("scope",c.scopeText(d));$("scope").hidden=!$("scope").textContent;
+  $("simulated").checked=!!d.simulated;$("simulated").parentElement.hidden=d.demo;
+  $("confirm").checked=d.demo;$("confirm").disabled=d.demo||!n;
+  $("confirm").parentElement.hidden=d.demo||!n;
+  $("browser").hidden=!n;
+  $("reset").disabled=false;$("save").disabled=false;
+  words("sessions",n);words("events",d.count);words("photos",d.gp.CAMERA+d.gp.SIM);
+  $("gp").hidden=!(d.gp.files||d.gp.bad||d.gp.unmatched||d.gp.conflict);
+  const notes=c.notes(d);
+  $("warnings").hidden=!notes.length;
+  $("issues").replaceChildren();
+  for(const text of notes)node($("issues"),"li",text);
+  $("batch").replaceChildren();
+  d.groups.forEach((s,i)=>{
+    node($("batch"),"option",c.title(s)+(s.flags.length?" · 待核":"")).value=i;
+  });
+  if(n)page=Math.floor((d.groups[0].rows.length-1)/PAGE);
+  refresh();
+  message(!n?"所选范围没有可用的 BB 开机记录。":
+    d.demo?"模拟示例 · 已选拍摄后空闲的批次，末尾有两条心跳，未见结束记录。":
+    d.incomplete?"选择中有异常。请先核对记录缺口和批次范围。":
+    "读取完成。按编号从大到小排列，跨批次不计算时间差。",!n||d.incomplete?"warn":d.demo?"info":"good");
+}
+async function start(files,folder=false,demo=false){
+  reset();
+  const id=token;
+  $("reset").disabled=false;
+  message("正在读取本地日志…");
+  try{
+    const d=await c.load(files,{folder,alive:()=>token===id,progress:(n,m)=>message("正在读取 "+n+" / "+m)});
+    if(token===id){d.demo=demo;display(d)}
+  }catch(e){
+    if(token!==id)return;
+    reset();message("读取中断，请重新复制日志后分批选择。","warn");
+  }
+}
+function choose(input,folder){
+  const list=Array.prototype.slice.call(input.files,0,c.LIMIT.entries+1);
+  if(list.length)start(list,folder);
+}
+$("open").onclick=()=>$("files").click();
+$("folder").hidden=!("webkitdirectory" in $("directory"));
+$("folder").onclick=()=>$("directory").click();
+$("files").onchange=()=>choose($("files"),false);
+$("directory").onchange=()=>choose($("directory"),true);
+$("reset").onclick=reset;
+$("demo").onclick=()=>start(c.example(),false,true);
+$("confirm").onchange=refresh;
+$("simulated").onchange=()=>{if(current){current.simulated=$("simulated").checked;words("originText",c.sourceText(current));refresh()}};
+$("batch").onchange=()=>{selected=+$("batch").value;displaySession()};
+$("prev").onclick=()=>{if(selected>0){selected--;displaySession()}};
+$("next").onclick=()=>{if(current&&selected+1<current.groups.length){selected++;displaySession()}};
+$("earlier").onclick=()=>{if(page>0){page--;renderPage()}};
+$("later").onclick=()=>{if(current&&(page+1)*PAGE<current.groups[selected].rows.length){page++;renderPage()}};
+$("save").onclick=()=>{
+  if(!current)return;
+  const blob=new Blob(["\ufeff",c.report(current,confirmed(),selected)],{type:"text/plain;charset=utf-8"});
+  const link=document.createElement("a"),url=URL.createObjectURL(blob);
+  link.href=url;link.download="GFX-PRO-BB-"+(current.demo?"DEMO-":"")+new Date().toISOString().replace(/[-:.]/g,"")+".txt";
+  document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+};
+for(const ev of ["dragover","drop"])window.addEventListener(ev,e=>e.preventDefault());
+$("drop").ondragover=e=>{e.preventDefault();$("drop").classList.add("over")};
+$("drop").ondragleave=()=>$("drop").classList.remove("over");
+$("drop").ondrop=e=>{e.preventDefault();$("drop").classList.remove("over");choose(e.dataTransfer,false)};
+words("limits","只读所选目录顶层的 BB 和 GP 六位编号 CSV。每份最多 1 KiB，单批最多 16,384 份，最多检查 24,576 个目录项。页尾只说明页面结构完整。TXT 省略原文件名、路径、照片编号和原始行，保留当前批次和编号最大的其他 31 批摘要，每批最多列末 6 条可读记录。");
+reset();
+})();
+</script>
+</body></html>

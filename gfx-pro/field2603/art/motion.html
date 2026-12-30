@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>肩屏动画对照 · 0.26.03</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f2ee;color:#1d2825;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+main{width:min(1120px,94vw);margin:auto;padding:28px 0 60px}header,figcaption,nav,.controls,.key{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header,figcaption,nav{justify-content:space-between}
+header{border-bottom:1px solid #cccfc9;padding-bottom:12px}header b,span,output{font:bold 13px/1.5 Consolas,monospace;letter-spacing:.04em}
+h1{font-size:clamp(24px,3vw,34px);margin:20px 0 4px;letter-spacing:.03em}h2{margin:32px 0 6px}p{margin:3px 0 12px;color:#53615d}
+button,select{font:inherit;color:inherit;background:white;padding:6px 13px;border:1px solid #cdd4cf;border-radius:8px;cursor:pointer}
+button[aria-pressed=true],#play{color:white;background:#194e40;border-color:#194e40}button:disabled{opacity:.55;cursor:default}
+nav{position:sticky;top:0;z-index:1;background:#f1f2eef5;padding:10px 0 14px;backdrop-filter:blur(6px)}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}figure{margin:0;background:white;overflow:hidden;border-radius:12px;border:1px solid #dcdfd9}
+figcaption{padding:12px;font-size:15px;font-weight:600;gap:3px}span{color:#a3330e}small{font-size:12px;color:#61716b;font-weight:400}
+.box{padding:10px;background:#1f2523;display:grid;place-items:center}canvas{width:min(100%,304px);display:block;image-rendering:pixelated;aspect-ratio:304/230;height:auto}
+#wall.large{grid-template-columns:repeat(2,1fr)}.large canvas{width:100%}
+@media(max-width:880px){.grid{grid-template-columns:repeat(2,1fr)}#wall.large{grid-template-columns:1fr}}
+@media(max-width:600px){.grid{grid-template-columns:1fr}button,select{font-size:13px;padding:6px 9px}nav{gap:6px}.controls{gap:6px}}
+</style>
+<main><header><b>GFX PRO　/　GFX100S</b><small>0.26.03　·　本地预览</small></header>
+<h1>肩屏动画对照</h1>
+<p>08–15 使用你精修后的黑白画面。动画版只在电脑上，同一编号在机内可放一份文件。</p>
+<nav><div class="controls"><button id="move" aria-pressed="true">动画备选</button><button id="still" aria-pressed="false">我的静态图</button><button id="zoom" aria-pressed="false">放大</button></div>
+<div class="controls"><button id="play">暂停</button><button id="step">逐帧</button><output id="index"></output>
+<select aria-label="播放帧率" id="speed"><option value="500">2 帧/秒</option><option value="1000">1 帧/秒</option><option value="2000">0.5 帧/秒</option></select></div></nav>
+<div class="grid" id="wall"></div>
+<h2>原卡动画对照</h2><p>在「I.Q. → GFX PRO → 壁纸图库」选 04 或 06，再到「壁纸动效」选择每秒 2 帧。下面两张按原卡备份播放。</p>
+<div class="grid" id="existing"></div>
+<p style="margin-top:20px">预览按设备文件解码。静态图为 304 × 230，动画每帧为 152 × 115，放大两倍显示。逐帧查看时，重复的画面用于保持动作停顿。</p>
+</main>
+<script>
+'use strict';
+const items=/*EMBED*/null;
+const $=id=>document.getElementById(id);
+let frame=0,timer,run=true,still=false;
+function decode(s,animated){
+ const bytes=atob(s),w=animated?152:304,h=animated?115:230;
+ if(bytes.length!==8748||bytes.slice(0,8)!==(animated?'GFXANIM1':'GFXWALL1'))throw Error('肩屏格式错误');
+ return Array.from({length:animated?4:1},(_,f)=>{
+  const out=new ImageData(304,230);
+  for(let y=0;y<230;y++)for(let x=0;x<304;x++){
+   const p=(f+1)*w*h-1-(animated?(y>>1)*w+(x>>1):y*w+x),i=4*(304*y+x);
+   const v=(bytes.charCodeAt(8+(p>>3))&(128>>(p&7)))?255:0;
+   out.data[i]=out.data[i+1]=out.data[i+2]=v;out.data[i+3]=255;
+  }
+  return out;
+ });
+}
+const cards=items.map(t=>{
+ const fig=document.createElement('figure'),box=document.createElement('div'),c=document.createElement('canvas'),cap=document.createElement('figcaption');
+ box.className='box';c.width=304;c.height=230;c.setAttribute('aria-label',t.title);
+ box.append(c);fig.append(box,cap);$(t.still?'wall':'existing').append(fig);
+ const num=document.createElement('span'),title=document.createElement('strong'),sub=document.createElement('small');
+ num.textContent=t.id;title.textContent=t.title;cap.append(num,title,sub);
+ return {t,sub,ctx:c.getContext('2d'),a:decode(t.anim,true),s:t.still?decode(t.still,false)[0]:null};
+});
+function draw(){
+ for(const card of cards){
+  const {ctx,s,a,t,sub}=card;ctx.putImageData(still&&s?s:a[frame],0,0);
+  sub.textContent=still&&s?'阈值 '+t.cut+' · 抖动 '+t.strength+'%':s?'抖动 '+t.strength+'%':'原卡备份';
+ }
+ $('index').textContent=(frame+1)+' / 4';
+}
+function tick(){frame=(frame+1)%4;draw()}
+function update(){clearInterval(timer);$('play').textContent=run?'暂停':'播放';if(run)timer=setInterval(tick,Number($('speed').value));draw()}
+function mode(v){still=v;$('move').setAttribute('aria-pressed',String(!v));$('still').setAttribute('aria-pressed',String(v));draw()}
+$('move').onclick=()=>mode(false);$('still').onclick=()=>mode(true);
+$('play').onclick=()=>{run=!run;update()};
+$('step').onclick=()=>{run=false;mode(false);tick();update()};
+$('speed').onchange=update;
+$('zoom').onclick=()=>{const on=$('wall').classList.toggle('large');$('zoom').setAttribute('aria-pressed',String(on));$('zoom').textContent=on?'还原':'放大'};
+update();
+</script>
+</html>

@@ -1,0 +1,2273 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * GFX100S 2.13 Native UI Typography, Custom 4-Bit AA DRIVE Icons & Orthogonal Theme Hooks
+ *
+ * Pure integer ARMv7 freestanding implementation:
+ *   - ZERO float/double/VFP/NEON instructions -> 0 D16..D31 register leaks!
+ *   - Stack usage strictly < 160 B per function.
+ *   - 0 BKUP/NAND writes; 100% host-testable under ASan + UBSan.
+ */
+
+#include "pro_ui_font_icons.h"
+#include "pro_ab_slots.h"
+#include "pro_font5x7.h"
+
+#if defined(__arm__) && !defined(PRO_UI_HOST_TEST)
+#ifndef PRO_SHARED_STATE
+#define PRO_SHARED_STATE __attribute__((section(".pro_shared_state")))
+#endif
+#else
+#ifndef PRO_SHARED_STATE
+#define PRO_SHARED_STATE
+#endif
+#endif
+
+/* ============================================================================
+ * 0. Global State & Host-Test Environment Hooks
+ * ============================================================================ */
+
+#ifdef PRO_UI_HOST_TEST
+volatile u32 g_pro_ring_prop_mask = 0u;
+
+ProUiThemeState g_pro_ui_theme = {
+    0u,   /* glass_enabled */
+    0u,   /* starlight_enabled */
+    164u, /* glass_panel_alpha (~64% smoked glass) */
+    194u  /* glass_edge_alpha  (~76% crisp hairlines) */
+};
+#else
+/* Persistent NOLOAD .pro_shared_state (0x0089A000..0x0089EFFF): survives A->B->A swaps!
+ * Default panel/edge alphas (164/194) are lazily populated when zero. */
+PRO_SHARED_STATE volatile u32 g_pro_ring_prop_mask;
+PRO_SHARED_STATE ProUiThemeState g_pro_ui_theme;
+#endif
+
+static inline void pro_ui_ensure_theme_defaults(void) {
+    if (g_pro_ui_theme.glass_panel_alpha == 0u) {
+        g_pro_ui_theme.glass_panel_alpha = 164u;
+    }
+    if (g_pro_ui_theme.glass_edge_alpha == 0u) {
+        g_pro_ui_theme.glass_edge_alpha = 194u;
+    }
+}
+
+#ifdef PRO_UI_HOST_TEST
+static u64 g_host_arena_start = (u64)PRO_UI_ARENA_START;
+static u64 g_host_arena_end   = (u64)PRO_UI_ARENA_END;
+static const u8 *g_host_theme1_pal = (const u8 *)0;
+static const u8 *g_host_theme3_pal = (const u8 *)0;
+
+void gfx_pro_ui_host_set_env(u64 arena_start, u64 arena_end,
+                             u64 ring_base,
+                             const u8 *theme1_pal, const u8 *theme3_pal) {
+    g_host_arena_start = arena_start;
+    g_host_arena_end   = arena_end;
+    (void)ring_base; /* Retained for the host ABI. Glyphs are independent of storage. */
+    g_host_theme1_pal  = theme1_pal;
+    g_host_theme3_pal  = theme3_pal;
+}
+#endif
+
+static inline __UINTPTR_TYPE__ ptr_to_uptr(const void *p) {
+    return (__UINTPTR_TYPE__)p;
+}
+
+static inline u32 is_in_pro_arena(const void *p) {
+    __UINTPTR_TYPE__ addr = ptr_to_uptr(p);
+#ifdef PRO_UI_HOST_TEST
+    return ((u64)addr >= g_host_arena_start && (u64)addr < g_host_arena_end) ? 1u : 0u;
+#else
+    if (addr >= (__UINTPTR_TYPE__)PRO_UI_ARENA_START &&
+        addr < (__UINTPTR_TYPE__)PRO_UI_ARENA_END) {
+        return 1u;
+    }
+    if (addr >= (__UINTPTR_TYPE__)PRO_UI_SLOT_A_START &&
+        addr < (__UINTPTR_TYPE__)PRO_UI_SLOT_A_END) {
+        return 1u;
+    }
+    if (addr >= (__UINTPTR_TYPE__)PRO_UI_SLOT_B_START &&
+        addr < (__UINTPTR_TYPE__)PRO_UI_SLOT_B_END) {
+        return 1u;
+    }
+#ifdef PRO_ROOM
+    if (addr >= PRO_ROOM_A_BASE && addr < PRO_ROOM_END) {
+        return 1u;
+    }
+#endif
+    return 0u;
+#endif
+}
+
+/* 0x03FCBD94 turns an ASCII pointer into UTF-16 for the font. Stock moves every
+ * character to the fixed-pitch face at U+E100. Labels from this mod stay in the
+ * proportional face that stock message text uses. Other callers keep stock. */
+static inline u16 stock_glyph(u16 ch) {
+    return ch > 0xFFu ? ch : (u16)((u32)ch - GFX_UI_PUA_OFFSET);
+}
+
+#if defined(__arm__) && !defined(PRO_UI_HOST_TEST)
+extern u32 gfxp_ui26_text(const char *, u16 *);
+#else
+static u32 gfxp_ui26_text(const char *s, u16 *d) { (void)s; (void)d; return 0; }
+#endif
+u32 gfx_pro_hook_ascii_to_u16(const char *src, u16 *dst) {
+    if (!src || !dst) return 0u;
+    u32 converted = gfxp_ui26_text(src,dst);
+    if (converted) return converted & 255u;
+    u32 ours = is_in_pro_arena(src);
+    u32 len = 0u;
+    while (len < GFX_UI_ASCII_MAX_LEN && src[len]) {
+        u8 ch = (u8)src[len];
+        dst[len] = ours && ch >= 0x20u && ch < 0x7Fu ? ch : stock_glyph(ch);
+        ++len;
+    }
+    dst[len] = 0u;
+    return len;
+}
+
+u32 gfx_pro_hook_u16_copy(const u16 *src, u16 *dst) {
+    if (!src || !dst) return 0u;
+    u32 len = 0u;
+    while (len < GFX_UI_U16_MAX_LEN && src[len]) {
+        dst[len] = stock_glyph(src[len]);
+        ++len;
+    }
+    dst[len] = 0u;
+    return len;
+}
+
+/* Letter widths of the proportional face. The patcher reads them from the user's
+ * firmware, so these hooks never call stock code. */
+#ifdef PRO_UI_HOST_TEST
+extern const u8 font_widths[95];
+#elif defined(PRO_UI_FONT_WIDTHS)
+#include "font_widths.generated.h"
+#else
+static const u8 font_widths[95] = {[0 ... 94] = PRO_UI_ADVANCE};
+#endif
+
+static u32 letter_width(u8 ch) {
+    return ch >= 0x20u && ch < 0x7Fu ? font_widths[ch - 0x20u] : PRO_UI_ADVANCE;
+}
+
+/* Widest line of one label at 100 percent. */
+static u32 label_width(const char *s, u32 *lines) {
+    u32 widest = 0u, w = 0u;
+    *lines = 1u;
+    u32 converted = gfxp_ui26_text(s, (u16 *)0);
+    if (converted) return converted >> 8;
+    for (u32 i = 0u; i < GFX_UI_ASCII_MAX_LEN && s[i]; i++) {
+        if (s[i] == '\n') {
+            w = 0u;
+            ++*lines;
+            continue;
+        }
+        w += letter_width((u8)s[i]);
+        if (w > widest) { widest = w; }
+    }
+    return widest;
+}
+
+/* Stock 0x03FD18FC(id, line, *x, *y) gives every pointer string 100, 100 and
+ * every other unknown ID 0, 0. `s` is set only for the text draw at 0x03FCE30C. */
+void gfx_pro_hook_text_scale(const char *s, u32 base, u16 *x, u16 *y) {
+    u32 lines, w;
+    *x = *y = (u16)base;
+    if (s && is_in_pro_arena(s) && (w = label_width(s, &lines)) > PRO_UI_LABEL_WIDTH) {
+        *x = (u16)(PRO_UI_LABEL_WIDTH * 100u / w);
+    }
+}
+
+/* Size of a label for stock 0x03FD1B00(msg_or_ptr, u16 out_wh[2]), which gives
+ * 0 x 0 for any pointer and would collapse the card and popup around it.
+ * Returns 0 to continue in stock at 0x03FD1B08. */
+u32 gfx_pro_hook_measure_text(const char *s, u16 out_wh[2]) {
+    if (!out_wh || !s || !is_in_pro_arena(s)) {
+        return 0u;
+    }
+    u32 lines, w = label_width(s, &lines), h = lines * PRO_UI_LINE_STEP;
+    out_wh[0] = (u16)(w > PRO_UI_LABEL_WIDTH ? PRO_UI_LABEL_WIDTH : w);
+    out_wh[1] = (u16)(h > 240u ? 240u : h);
+    return 1u;
+}
+
+#if !defined(PRO_UI_HOST_TEST) && defined(__arm__)
+__attribute__((naked)) void gfx_pro_tramp_text_scale(void) {
+    __asm__ volatile(
+        "cmp   r0, #0xFE000000\n\t"
+        "mov   r0, #0\n\t"
+        "movne r1, #0\n\t"
+        "bne   1f\n\t"
+        "mov   r1, #100\n\t"
+        "movw  r12, #0xE310\n\t" /* returning to 0x03FCE310: r11 is that frame */
+        "movt  r12, #0x03FC\n\t"
+        "cmp   lr, r12\n\t"
+        "ldreq r0, [r11, #-0x30]\n\t"
+        "1: b  gfx_pro_hook_text_scale\n\t"
+    );
+}
+
+__attribute__((naked)) void gfx_pro_tramp_measure_text(void) {
+    __asm__ volatile(
+        "push {r0-r3, r12, lr}\n\t"
+        "bl   gfx_pro_hook_measure_text\n\t"
+        "cmp  r0, #0\n\t"
+        "pop  {r0-r3, r12, lr}\n\t"
+        "bxne lr\n\t"
+        ".word 0xE92D4FF0\n\t" /* push {r4-r11, lr} */
+        ".word 0xE28DB020\n\t" /* add  r11, sp, #32 */
+        "ldr  pc, [pc, #-4]\n\t"
+        ".word 0x03FD1B08\n\t"
+    );
+}
+#endif
+
+/*
+ * Maps custom Film Simulation item_val values (0x20..0x23) to stock 350x68
+ * Film-Box header widgets inside 0x0411EEC0..0x0411FBDC (used by 0x03D9E854
+ * -> 0x03BF6160). Every stock pair places the bright daytime card at `addr`
+ * (odd icon_id, high-contrast light title bar for black text) and its matching
+ * red-night Starlight partner at `addr + 0x54` (even icon_id):
+ *   0x20 REALA ACE    -> 0x0411EECC (emerald #00BC16 + bright silver #E5E5E5 + grey #B2B2B3)
+ *   0x21 FORTE CHROME -> 0x0411F604 (lime #B9DD54 + light grey #B2B2B3 + brown #6A3906)
+ *   0x22 WARM NEG+    -> 0x0411F16C (orange #E75514 + warm amber #F5B32D + charcoal #191919)
+ *   0x23 USER .CUBE   -> 0x0411F6AC (green/silver + light grey #B2B2B3 + black #000000)
+ *   0x24 NATURAL      -> 0x0411F01C (stock film box 0xFF00012B)
+ *   0x25 NATURAL REPRO -> 0x0411F2BC (stock film box 0xFF000133)
+ * Returns 0 for all other values (no header draw).
+ */
+u32 gfx_pro_fsim_hdr_widget(u32 item_val) {
+    u32 base = 0u;
+    switch (item_val) {
+        case 0x20u: base = 0x0411EECCu; break;
+        case 0x21u: base = 0x0411F604u; break;
+        case 0x22u: base = 0x0411F16Cu; break;
+        case 0x23u: base = 0x0411F6ACu; break;
+        case 0x24u: base = 0x0411F01Cu; break;
+        case 0x25u: base = 0x0411F2BCu; break;
+        default:    return 0u;
+    }
+    return g_pro_ui_theme.starlight_enabled ? (base + 0x54u) : base;
+}
+
+#if !defined(PRO_UI_HOST_TEST) && defined(__arm__)
+typedef u32 (*stock_fsim_get_val_fn)(u32 dgrp, u32 arg1, u32 arg2, u32 arg3);
+
+u32 gfx_pro_fsim_hdr_widget_at(u32 r11_fp) {
+    if (r11_fp < 0x00100110u || r11_fp >= 0x80000000u) {
+        return 0u;
+    }
+    u32 base = *(const volatile u32 *)(__UINTPTR_TYPE__)0x01C66078u;
+    u32 item_val;
+    if (base >= 0x00100000u && base < 0x80000000u &&
+        *(const volatile u8 *)(__UINTPTR_TYPE__)(base + 0xF274u) == 1u) {
+        u32 arg1 = *(const volatile u32 *)(__UINTPTR_TYPE__)(r11_fp - 0x10Cu);
+        stock_fsim_get_val_fn get_fn = (stock_fsim_get_val_fn)(__UINTPTR_TYPE__)0x03FED170u;
+        extern u32 gfxp_film_current_row(u32);
+        item_val = gfxp_film_current_row(get_fn(0x451u, arg1, 1u, 0u));
+    } else {
+        item_val = *(const volatile u32 *)(__UINTPTR_TYPE__)(r11_fp - 0x3Cu);
+    }
+    extern u32 gfxp_film_focus(u32, u32);
+    item_val = gfxp_film_focus(item_val, 0u);
+    return gfx_pro_fsim_hdr_widget(item_val);
+}
+
+/*
+ * Hook @ 0x03DA01C4 (single common tail entry reached by ALL 4 paths before
+ * 0x03DA1ABC desc box! exp_orig=0xE51B30FC ldr r3,[r11,#-0xfc]; overwrites
+ * 0x03DA01C8 0xE3530000 cmp r3,#0; resumes 0x03DA01CC). Preserves r0-r12, lr
+ * and replays cmp r3,#0 so CPSR flags for 0x03DA01CC bne are 100% exact.
+ */
+__attribute__((naked)) void gfx_pro_tramp_fsim_card_hdr(void) {
+    __asm__ volatile(
+        "push {r0-r3, r12, lr}\n\t"
+        "mov  r0, r11\n\t"
+        "bl   gfx_pro_fsim_hdr_widget_at\n\t"
+        "cmp  r0, #0\n\t"
+        "beq  1f\n\t"
+        "strh r4, [r0, #0x14]\n\t"
+        "strh r5, [r0, #0x16]\n\t"
+        "ldr  r3, 2f\n\t"
+        "blx  r3\n\t"
+        "1:\n\t"
+        "pop  {r0-r3, r12, lr}\n\t"
+        ".word 0xE51B30FC\n\t" /* ldr r3, [r11, #-0xfc] */
+        ".word 0xE3530000\n\t" /* cmp r3, #0 */
+        "ldr  pc, [pc, #-4]\n\t"
+        ".word 0x03DA01CC\n\t"
+        "2:\n\t"
+        ".word 0x03BF6160\n\t"
+    );
+}
+
+/*
+ * Hook @ 0x03DA1B30 (exp_orig=0xE2800014 add r0,r0,#0x14; overwrites 0x03DA1B34
+ * 0xE1C601BA strh r0,[r6,#0x1a]; resumes 0x03DA1B38). Enforces minimum 48 px text
+ * height before stock +20 (68 px logical / 109 px @ 768) so the translucent white
+ * description card completely encloses 1-line Pro labels with zero overhang.
+ */
+__attribute__((naked)) void gfx_pro_tramp_fsim_desc_h(void) {
+    __asm__ volatile(
+        "cmp   r0, #48\n\t"
+        "movlo r0, #48\n\t"
+        ".word 0xE2800014\n\t" /* add  r0, r0, #0x14 */
+        ".word 0xE1C601BA\n\t" /* strh r0, [r6, #0x1a] */
+        "ldr   pc, [pc, #-4]\n\t"
+        ".word 0x03DA1B38\n\t"
+    );
+}
+#endif
+
+/* ============================================================================
+ * 2. Custom 4-Bit Anti-Aliased Monochrome Icon Engine
+ * ============================================================================ */
+
+/* Subject detection icons in the 150x42 right column slot. */
+#define PRO_ICON_SUBJ_HUMAN    0xFF000CEFu
+#define PRO_ICON_SUBJ_ANIMAL   0xFF000CF0u
+#define PRO_ICON_SUBJ_BIRD     0xFF000CF1u
+#define PRO_ICON_SUBJ_VEHICLE  0xFF000CF2u
+#define PRO_ICON_SUBJ_AUTO     0xFF000CF3u
+#define PRO_ICON_MOVPIX_4K_43  0xFF000CF4u
+#define PRO_ICON_MOVPIX_29K_43 0xFF000CF5u
+#define PRO_ICON_MOVPIX_4KCROP 0xFF000CF6u
+#define PRO_ICON_SUBJ_COUNT    5u
+#define PRO_ICON_MOVPIX_COUNT  3u
+#define PRO_ICON_SUBJ_W        150u
+#define PRO_ICON_SUBJ_H        42u
+#define PRO_ICON_SUBJ_LOG_W    150u
+#define PRO_ICON_SUBJ_LOG_H    42u
+#define PRO_ICON_MOVPIX_W      130u
+#define PRO_ICON_MOVPIX_H      44u
+#define PRO_ICON_MOVPIX_LOG_W  81u
+#define PRO_ICON_MOVPIX_LOG_H  28u
+
+const ProIconDesc g_pro_icon_descs[PRO_ICON_COUNT] = {
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_DRIVE_ND  },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_DRIVE_GND },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_DRIVE_TRAILS },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_ND_2      },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_ND_4      },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_ND_8      },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_ND_16     },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_ND_64     },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_ND_128    },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_DRIVE_HDR },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_GND_2S    },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_GND_4S    },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_GND_8S    },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_GND_4H    },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_GND_8H    },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_DGO       },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_DGO_ES    },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_FS_REALA  },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_FS_FORTE  },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_FS_NOSTP  },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_FS_CUBE   },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_DR800     },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_SUBJ_HUMAN    },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_SUBJ_ANIMAL   },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_SUBJ_BIRD     },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_SUBJ_VEHICLE  },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_SUBJ_AUTO     },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_MOVPIX_4K_43  },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_MOVPIX_29K_43 },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_MOVPIX_4KCROP },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_FILM + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_FILM + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_FILM + 2u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_FILM + 3u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_PIXEL + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_PIXEL + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_FPS + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_FPS + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_BR + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_BR + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_BR + 2u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_BR + 3u },
+    { PRO_ICON_DESC_MAGIC, PRO_Q_BR + 4u },
+    { PRO_ICON_DESC_MAGIC, PRO_FS_SMALL + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_FS_SMALL + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_FS_SMALL + 2u },
+    { PRO_ICON_DESC_MAGIC, PRO_FS_SMALL + 3u },
+    { PRO_ICON_DESC_MAGIC, PRO_RAIL_PIXEL + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_RAIL_PIXEL + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_RAIL_FPS + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_RAIL_FPS + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_FPS_SMALL + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_FPS_SMALL + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_FILM_RAIL + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_FILM_RAIL + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_FILM_SMALL + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_FILM_SMALL + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_FILM_TILE + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_FILM_TILE + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_TRAILS_2 + 0u },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_TRAILS_2 + 1u },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_TRAILS_2 + 2u },
+    { PRO_ICON_DESC_MAGIC, PRO_ICON_TRAILS_2 + 3u },
+};
+_Static_assert(sizeof(g_pro_icon_descs) <= 512u, "Shared icon descriptors overflow");
+
+#ifndef PRO_UI_HOST_TEST
+typedef struct {
+    u16 w;
+    u16 h;
+    u8  kind;
+    u8  pad[3];
+    const void *ptr;
+} StockIconEntry;
+
+static const StockIconEntry *lookup_stock_icon(u32 icon_id) {
+    u32 idx = icon_id - 0xFF000000u;
+    if (idx <= GFX_STOCK_ICON_MAX_STD_IDX) {
+        return &((const StockIconEntry *)(__UINTPTR_TYPE__)GFX_STOCK_ICON_TABLE_ADDR)[idx];
+    }
+    if (idx == GFX_STOCK_ICON_EXTRA_IDX) {
+        return (const StockIconEntry *)(__UINTPTR_TYPE__)GFX_STOCK_ICON_EXTRA_ADDR;
+    }
+    return (const StockIconEntry *)0;
+}
+#endif
+
+static inline u32 is_subj_icon_id(u32 icon_id) {
+    return (icon_id >= PRO_ICON_SUBJ_HUMAN && icon_id <= PRO_ICON_SUBJ_AUTO) ? 1u : 0u;
+}
+
+static inline u32 is_movpix_icon_id(u32 icon_id) {
+    return (icon_id >= PRO_ICON_MOVPIX_4K_43 && icon_id <= PRO_ICON_MOVPIX_4KCROP) ? 1u : 0u;
+}
+
+static inline u32 is_extended_icon(u32 id) {
+    return id >= PRO_Q_FILM && id <= PRO_ICON_ID_MAX;
+}
+
+static inline u32 is_custom_icon_id(u32 id) {
+    return (id >= PRO_ICON_ID_BASE && id <= PRO_ICON_MOVPIX_4KCROP) || is_extended_icon(id);
+}
+
+static inline u32 is_badge_icon_id(u32 id) {
+    return id >= PRO_ICON_FS_REALA && id < PRO_ICON_TRAILS_2 && is_custom_icon_id(id);
+}
+
+u32 gfx_pro_hook_icon_width(u32 icon_id) {
+    if (is_extended_icon(icon_id)) {
+        if (icon_id >= PRO_ICON_TRAILS_2) return PRO_ICON_DEFAULT_DIM;
+        if (icon_id < PRO_FS_SMALL) return 80u;
+        if (icon_id < PRO_RAIL_PIXEL) return 36u;
+        if (icon_id < PRO_FPS_SMALL) return 150u;
+        if (icon_id < PRO_FILM_RAIL) return 66u;
+        return icon_id < PRO_FILM_SMALL ? 150u : icon_id < PRO_FILM_TILE ? 36u : 80u;
+    }
+    if (is_subj_icon_id(icon_id)) {
+        return PRO_ICON_SUBJ_LOG_W;
+    }
+    if (is_movpix_icon_id(icon_id)) {
+        return PRO_ICON_MOVPIX_LOG_W;
+    }
+    if (is_custom_icon_id(icon_id)) {
+        return is_badge_icon_id(icon_id) ? PRO_ICON_BADGE_W : PRO_ICON_DEFAULT_DIM;
+    }
+#ifndef PRO_UI_HOST_TEST
+    const StockIconEntry *e = lookup_stock_icon(icon_id);
+    return e ? (u32)e->w : 0u;
+#else
+    return 0u;
+#endif
+}
+
+u32 gfx_pro_hook_icon_height(u32 icon_id) {
+    if (is_extended_icon(icon_id)) {
+        if (icon_id >= PRO_ICON_TRAILS_2) return PRO_ICON_DEFAULT_DIM;
+        if (icon_id < PRO_FS_SMALL) return 48u;
+        if (icon_id < PRO_RAIL_PIXEL) return 36u;
+        if (icon_id < PRO_FPS_SMALL) return 42u;
+        if (icon_id < PRO_FILM_RAIL) return 32u;
+        return icon_id < PRO_FILM_SMALL ? 42u : icon_id < PRO_FILM_TILE ? 36u : 48u;
+    }
+    if (is_subj_icon_id(icon_id)) {
+        return PRO_ICON_SUBJ_LOG_H;
+    }
+    if (is_movpix_icon_id(icon_id)) {
+        return PRO_ICON_MOVPIX_LOG_H;
+    }
+    if (is_custom_icon_id(icon_id)) {
+        return is_badge_icon_id(icon_id) ? PRO_ICON_BADGE_H : PRO_ICON_DEFAULT_DIM;
+    }
+#ifndef PRO_UI_HOST_TEST
+    const StockIconEntry *e = lookup_stock_icon(icon_id);
+    return e ? (u32)e->h : 0u;
+#else
+    return 0u;
+#endif
+}
+
+u32 gfx_pro_hook_icon_kind(u32 icon_id) {
+    if (is_custom_icon_id(icon_id)) {
+        /* kind == 0 => res_type == 2 => routes directly to 0x03fd0924 */
+        return 0u;
+    }
+#ifndef PRO_UI_HOST_TEST
+    const StockIconEntry *e = lookup_stock_icon(icon_id);
+    return e ? (u32)e->kind : 0u;
+#else
+    return 0u;
+#endif
+}
+
+const void *gfx_pro_hook_icon_desc(u32 icon_id) {
+    if (is_extended_icon(icon_id)) {
+        return &g_pro_icon_descs[PRO_ALIAS_COUNT + (icon_id - PRO_Q_FILM)];
+    }
+    if (is_custom_icon_id(icon_id)) {
+        return (const void *)&g_pro_icon_descs[icon_id - PRO_ICON_ID_BASE];
+    }
+#ifndef PRO_UI_HOST_TEST
+    const StockIconEntry *e = lookup_stock_icon(icon_id);
+    return e ? e->ptr : (const void *)0;
+#else
+    return (const void *)0;
+#endif
+}
+
+/* --- Drive icons: 36x36, 4-bit coverage, run-length coded ---
+ * An icon with a parent stores its difference from that icon. The decoder also
+ * scales to 58x58 on the LCD and 72x72 in the viewfinder. No .bss, under 200 B of stack. */
+
+typedef struct {
+    u16 off;
+    u16 len;
+    u8  parent; /* 0xFF = root, else root icon index to XOR with */
+} ProIconRleMeta;
+
+static const ProIconRleMeta kProIconRleMeta[PRO_ICON_DRAWN_COUNT] = {
+    {    0u, 135u, 0xFFu },
+    {  135u, 162u, 0x0Du },
+    {  297u, 268u, 0xFFu },
+    {  565u,  91u, 0x04u },
+    {  656u, 164u, 0xFFu },
+    {  820u,  95u, 0x04u },
+    {  915u, 125u, 0x04u },
+    { 1040u, 149u, 0x04u },
+    { 1189u, 134u, 0x04u },
+    { 1323u, 160u, 0xFFu },
+    { 1483u,  71u, 0x0Cu },
+    { 1554u,  74u, 0x0Du },
+    { 1628u, 190u, 0xFFu },
+    { 1818u, 154u, 0xFFu },
+    { 1972u,  74u, 0x0Cu },
+    { 2046u, 184u, 0xFFu },
+    { 2230u,  98u, 0x0Fu },
+    { 2328u, 211u, 0xFFu },
+    { 2539u,  91u, 0x11u },
+    { 2630u,  76u, 0x11u },
+    { 2706u, 127u, 0x11u },
+};
+
+/* Drawn and coded by tools/gen_artwork.py. */
+static const u8 kProIconRleBlob[] = {
+    0xBF, 0x89, 0xC4, 0xCB, 0x57, 0xCB, 0xC4, 0x85, 0xC8, 0x5B, 0xC8, 0x83, 0xC4, 0x5D, 0xC4, 0x82,
+    0xCB, 0x9C, 0xCB, 0x82, 0x5F, 0xBF, 0xBF, 0x93, 0x02, 0xC9, 0x82, 0x02, 0x81, 0x06, 0xC4, 0xCA,
+    0x8E, 0xC1, 0xCE, 0x8E, 0x01, 0xC7, 0x8D, 0xC0, 0xC7, 0x90, 0xC0, 0xCA, 0x8D, 0xC0, 0xCD, 0x89,
+    0x42, 0xD1, 0xE5, 0x00, 0xC4, 0x8E, 0xC5, 0x8C, 0xD1, 0xFE, 0x00, 0xC0, 0x8C, 0xD1, 0x20, 0x0B,
+    0x8C, 0xCF, 0x8F, 0xD1, 0xA0, 0x03, 0x9E, 0xD1, 0xF3, 0x00, 0xCA, 0x9E, 0xD1, 0xB0, 0x02, 0x9E,
+    0xCF, 0xC5, 0x04, 0x88, 0xCE, 0x91, 0xCD, 0x8C, 0xD1, 0xE5, 0x00, 0xC4, 0x8E, 0xCF, 0xC7, 0x88,
+    0x06, 0xCA, 0x8F, 0xCE, 0xC1, 0x8D, 0xC7, 0x44, 0x8B, 0xCF, 0xC9, 0x8B, 0xC4, 0xCA, 0x45, 0x85,
+    0x5C, 0xBF, 0xBF, 0x90, 0xCB, 0x9C, 0xCB, 0x82, 0xC4, 0x9C, 0xC4, 0x04, 0xC8, 0x9A, 0xC8, 0x06,
+    0xC4, 0xCB, 0x96, 0xCB, 0xC4, 0x3F, 0x8A, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0x83, 0x57, 0xAE, 0x3F,
+    0x86, 0x57, 0x2F, 0x57, 0x34, 0xD1, 0x7F, 0xFA, 0x99, 0xD7, 0x8E, 0xFE, 0x8D, 0xFF, 0xBF, 0x40,
+    0x0F, 0xF0, 0xC0, 0x43, 0xCE, 0xC8, 0x8A, 0xC8, 0x43, 0xD2, 0xA7, 0xFC, 0xFF, 0xCB, 0x88, 0x41,
+    0xC8, 0x89, 0xD5, 0xEF, 0x40, 0x43, 0x1F, 0x5F, 0xFF, 0xC2, 0x85, 0x01, 0xC4, 0xCF, 0xCE, 0x89,
+    0x41, 0x01, 0xD6, 0x46, 0x6D, 0x59, 0x9E, 0x80, 0xF0, 0xF0, 0x43, 0xC0, 0xCF, 0xCF, 0x8D, 0xD3,
+    0xBF, 0xF7, 0xD0, 0x0D, 0xCE, 0x98, 0xD4, 0x3F, 0xFE, 0x0D, 0x00, 0x9F, 0xC5, 0x97, 0xD1, 0xB0,
+    0x07, 0x82, 0xD3, 0x7F, 0xBF, 0x0F, 0x87, 0xC7, 0x91, 0xD7, 0xD0, 0x04, 0x9E, 0x00, 0xAE, 0xFF,
+    0x0F, 0xF0, 0xC0, 0x91, 0x41, 0x01, 0x41, 0x80, 0xCF, 0xC8, 0x82, 0xC8, 0xC7, 0xC7, 0x8E, 0xD2,
+    0xEF, 0x4F, 0xB0, 0xC1, 0x83, 0xC2, 0x82, 0xC0, 0x43, 0xC4, 0xCF, 0xCE, 0x89, 0xD6, 0x8F, 0xF9,
+    0x99, 0xE6, 0xE0, 0x07, 0x0B, 0x84, 0x01, 0x41, 0xC8, 0x0B, 0xD5, 0x8E, 0xFE, 0x80, 0x0D, 0x00,
+    0x20, 0xC4, 0x86, 0xCE, 0xC8, 0x3F, 0xBF, 0xBF, 0x9B, 0xBF, 0xB5, 0xD5, 0x15, 0x9C, 0xEF, 0xFE,
+    0xC9, 0x51, 0x94, 0xC2, 0xC9, 0x4B, 0xC9, 0xC2, 0x91, 0xD8, 0x8F, 0xFF, 0xB7, 0x31, 0x00, 0x13,
+    0x7B, 0xFF, 0xF8, 0x8E, 0xD2, 0x2C, 0xFF, 0x92, 0x09, 0xD2, 0x29, 0xFF, 0xC2, 0x8B, 0xD1, 0x3E,
+    0xFC, 0xC3, 0x0D, 0xD1, 0x3C, 0xFE, 0xC3, 0x89, 0xDC, 0x2E, 0xFA, 0x10, 0x00, 0x17, 0xBD, 0xFF,
+    0xDB, 0x71, 0x00, 0x01, 0xAF, 0xE2, 0x88, 0xCC, 0xCF, 0xCA, 0x03, 0xC8, 0x49, 0xC4, 0x03, 0xCA,
+    0xCF, 0xCC, 0x88, 0xD8, 0x4B, 0x10, 0x02, 0xCF, 0xFB, 0x52, 0x00, 0x25, 0xBD, 0x04, 0xD1, 0x1C,
+    0xF8, 0x0C, 0xD1, 0x2E, 0xFC, 0xC3, 0x07, 0xC1, 0x05, 0xC3, 0xCB, 0xC3, 0x8B, 0xD1, 0xCF, 0xB1,
+    0x1E, 0xD1, 0x8F, 0xC1, 0x1E, 0xD1, 0x1F, 0xF3, 0x05, 0xC3, 0xC3, 0x97, 0xC8, 0xC9, 0x06, 0xC9,
+    0xC9, 0x20, 0xD1, 0x1F, 0xF1, 0x9B, 0xD4, 0x49, 0xBC, 0xFF, 0xCB, 0x94, 0x1A, 0xC8, 0x45, 0xC8,
+    0x1C, 0xC7, 0x82, 0xC7, 0x1D, 0xC5, 0x82, 0xC5, 0x9C, 0xD2, 0x8F, 0x88, 0xF8, 0x9C, 0xD2, 0x93,
+    0x00, 0x39, 0x83, 0xC9, 0xC8, 0xC1, 0x1F, 0xC3, 0xCF, 0xCF, 0x9E, 0xD1, 0x1C, 0xF8, 0x1E, 0xD1,
+    0x1B, 0xFC, 0x0C, 0xC3, 0xCB, 0xC3, 0x84, 0xC1, 0x86, 0xD1, 0x3C, 0xFE, 0xC2, 0x8B, 0xD1, 0x8F,
+    0xC1, 0x83, 0xD8, 0xDB, 0x52, 0x00, 0x25, 0xBF, 0xFC, 0x20, 0x01, 0xB4, 0x09, 0xCC, 0xCF, 0xCA,
+    0x82, 0xC4, 0x49, 0xC8, 0x03, 0xCA, 0xCF, 0xCC, 0x88, 0xDC, 0x2E, 0xFA, 0x10, 0x00, 0x17, 0xBD,
+    0xFF, 0xDB, 0x71, 0x00, 0x01, 0xAF, 0xE2, 0x0A, 0xD1, 0x3E, 0xFC, 0xC3, 0x0D, 0xD1, 0x3C, 0xFE,
+    0xC3, 0x0C, 0xD2, 0x2C, 0xFF, 0x92, 0x88, 0xD2, 0x29, 0xFF, 0xC2, 0x0F, 0xD8, 0x8F, 0xFF, 0xB7,
+    0x31, 0x00, 0x13, 0x7B, 0xFF, 0xF8, 0x12, 0xC2, 0xC9, 0x4B, 0xC9, 0xC2, 0x15, 0xD5, 0x15, 0x9C,
+    0xEF, 0xFE, 0xC9, 0x51, 0x2F, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0x84, 0xD2,
+    0x2A, 0x90, 0x11, 0xC2, 0x9A, 0xD3, 0x2E, 0xF2, 0x00, 0xBE, 0xC2, 0x99, 0xD3, 0xAF, 0xB0, 0x02,
+    0xFF, 0xCA, 0x99, 0xD3, 0xEF, 0x4B, 0xF3, 0xFF, 0xCE, 0x99, 0xD3, 0x46, 0xBF, 0xF1, 0xFF, 0xCF,
+    0x1B, 0xD3, 0x8F, 0xF9, 0xD0, 0x0D, 0x9A, 0xD3, 0xEF, 0xF2, 0x70, 0x07, 0x99, 0xD3, 0x6F, 0xFA,
+    0xC2, 0x0A, 0xC2, 0x99, 0xD3, 0xCF, 0xC8, 0xF2, 0xAF, 0x9A, 0xD3, 0xFB, 0x10, 0x0A, 0xFF, 0xCF,
+    0x99, 0xD1, 0x90, 0x00, 0xCA, 0x43, 0x3E, 0x44, 0xD1, 0x20, 0x0D, 0xBD, 0x3F, 0xBF, 0xBF, 0x86,
+    0xBF, 0x89, 0xC4, 0xCB, 0x57, 0xCB, 0xC4, 0x85, 0xC8, 0x5B, 0xC8, 0x83, 0xC4, 0x5D, 0xC4, 0x82,
+    0xCB, 0x84, 0x01, 0xD3, 0x7F, 0xFF, 0x00, 0xFF, 0x04, 0xC3, 0xCA, 0x85, 0xCB, 0x82, 0x46, 0x02,
+    0xCA, 0x89, 0x01, 0xCA, 0x46, 0x8B, 0xC2, 0xC0, 0xCB, 0x85, 0x42, 0xC8, 0xC0, 0xC3, 0x92, 0xD1,
+    0xD1, 0x1D, 0x87, 0xCF, 0xC0, 0xC0, 0x92, 0xD1, 0xFB, 0x02, 0x87, 0xC8, 0xC0, 0xC3, 0x93, 0xCF,
+    0xCA, 0xC0, 0x84, 0x04, 0xCA, 0x94, 0xCF, 0xC7, 0x87, 0xC3, 0xCA, 0x47, 0x89, 0x58, 0x84, 0x1B,
+    0xBF, 0x9A, 0xD1, 0x7F, 0xFB, 0x9E, 0xD1, 0xDF, 0xF4, 0x9D, 0xD1, 0x4F, 0xFD, 0x0B, 0x92, 0xD1,
+    0xBF, 0xF7, 0x9D, 0xD1, 0x2F, 0xFF, 0xC1, 0x9D, 0xD3, 0x8F, 0xF9, 0xDF, 0xF2, 0x9A, 0xD1, 0xEF,
+    0xF3, 0x9D, 0xD1, 0x6F, 0xFB, 0xC0, 0x9D, 0xD1, 0xCF, 0xF5, 0x9E, 0x48, 0xBF, 0xA0, 0x04, 0xD1,
+    0xDF, 0xF2, 0x8F, 0xC1, 0x98, 0xC1, 0x84, 0xCB, 0xCF, 0xC7, 0x19, 0xC7, 0xCF, 0xCB, 0x82, 0xD1,
+    0x4F, 0xF7, 0xC1, 0x94, 0xD1, 0x17, 0xFF, 0xC4, 0x04, 0xC8, 0x5B, 0xC8, 0x06, 0xC4, 0xCB, 0x96,
+    0xCB, 0xC4, 0x3F, 0x8A, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0x84, 0xD2, 0x2A,
+    0x90, 0x11, 0xC2, 0x9A, 0xD3, 0x2E, 0xF2, 0x00, 0xBE, 0xC2, 0x99, 0xD3, 0xAF, 0xB0, 0x02, 0xFF,
+    0xCA, 0x99, 0xD3, 0xEF, 0x4B, 0xF3, 0xFF, 0xCE, 0x99, 0xD3, 0xFD, 0x0F, 0xF1, 0xFF, 0xCF, 0x99,
+    0xD3, 0xD7, 0x04, 0x16, 0x00, 0x9A, 0xD3, 0x61, 0x00, 0xC2, 0x00, 0xC4, 0x1D, 0xC4, 0xCF, 0x9D,
+    0xD3, 0x10, 0x0E, 0x86, 0x00, 0xCF, 0x1D, 0x42, 0x1D, 0xD3, 0x10, 0x0B, 0xFB, 0x00, 0xC1, 0x99,
+    0xC5, 0x06, 0xC5, 0x99, 0xD3, 0x2E, 0xFF, 0xF2, 0x01, 0x1C, 0xD3, 0x2A, 0xEF, 0x35, 0xD2, 0x3F,
+    0xBF, 0xBF, 0xA1, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xD7, 0x9E, 0xFF, 0x90,
+    0x00, 0x7E, 0x75, 0xFF, 0xC4, 0x92, 0x43, 0x82, 0xD1, 0xD4, 0x0B, 0x43, 0xC6, 0x98, 0xD1, 0x4A,
+    0x02, 0x44, 0xCE, 0xC1, 0x97, 0xD4, 0xB5, 0x08, 0x80, 0x1D, 0xFF, 0xC4, 0x90, 0xC4, 0xC8, 0x82,
+    0xD5, 0x2F, 0x40, 0xE4, 0x00, 0x34, 0x41, 0x12, 0xC6, 0x82, 0xD4, 0x8F, 0x46, 0x24, 0x6B, 0x71,
+    0x14, 0x83, 0xD4, 0xEF, 0x4C, 0x20, 0x0D, 0xFE, 0xC2, 0x96, 0xD1, 0x6F, 0xF0, 0xCF, 0x83, 0xCF,
+    0xCC, 0x96, 0xD5, 0xCF, 0xFE, 0xF2, 0x49, 0x4E, 0xFF, 0xC3, 0x95, 0x42, 0xD4, 0x40, 0x0B, 0xFF,
+    0xBF, 0xF4, 0x98, 0xD2, 0x50, 0x07, 0xFE, 0xCD, 0x9B, 0xCA, 0x04, 0x41, 0xCE, 0xC1, 0x95, 0x03,
+    0xD3, 0xB2, 0x00, 0xDF, 0xF6, 0x13, 0x86, 0xD2, 0x15, 0x10, 0xDC, 0xC4, 0x3F, 0xBF, 0xBF, 0x9F,
+    0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xD8, 0x2A, 0xEF, 0xEA, 0x20, 0x7F, 0xF9,
+    0xAE, 0xFE, 0xA2, 0x8F, 0xC2, 0xCE, 0x44, 0xD2, 0xE2, 0xDF, 0xDA, 0x44, 0xCE, 0xC2, 0x8E, 0xC4,
+    0xC8, 0xC9, 0x44, 0xD1, 0xEF, 0xF7, 0x46, 0xCA, 0x11, 0xD8, 0x44, 0x04, 0xFF, 0x5F, 0xF9, 0xFF,
+    0x40, 0x4F, 0xFE, 0x90, 0xD8, 0x10, 0x00, 0xFD, 0x0F, 0xF5, 0x44, 0x00, 0x0F, 0xFF, 0x90, 0xD5,
+    0x28, 0x8B, 0xF7, 0x2F, 0x9D, 0xFF, 0xC2, 0x95, 0xC4, 0x43, 0xD1, 0x19, 0xF3, 0x82, 0xD1, 0x1A,
+    0xFF, 0xC5, 0x94, 0xD5, 0x90, 0x9B, 0x0D, 0xFF, 0x3C, 0xFF, 0xC5, 0x12, 0xD7, 0x28, 0x8B, 0x30,
+    0x25, 0x0D, 0xFC, 0xFF, 0xF5, 0x13, 0xC1, 0x05, 0x42, 0xD1, 0xB1, 0x0F, 0xC5, 0x14, 0xD6, 0x44,
+    0x04, 0x00, 0x1F, 0xF9, 0x00, 0x05, 0x13, 0xD4, 0x48, 0x9F, 0xFF, 0x00, 0x5F, 0xCF, 0x03, 0x44,
+    0x8E, 0xC2, 0xCE, 0x44, 0xD3, 0xE2, 0x00, 0x20, 0x0D, 0x93, 0xD3, 0x02, 0xAE, 0xFE, 0xA2, 0xC0,
+    0x9A, 0x3F, 0xBF, 0xBF, 0x8B, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xD7, 0x2A,
+    0xEF, 0xEA, 0x20, 0x7F, 0xFB, 0x07, 0xFF, 0xCB, 0x90, 0xC2, 0xCE, 0x44, 0xD4, 0xE2, 0xDF, 0xF4,
+    0x0D, 0xFF, 0xC4, 0x90, 0xCA, 0x46, 0xD3, 0xEF, 0xFD, 0x04, 0xFF, 0xCD, 0x12, 0xD7, 0xEF, 0xF4,
+    0x04, 0xFF, 0x5F, 0xF7, 0x0B, 0xFF, 0xC7, 0x91, 0x42, 0x02, 0xD4, 0x46, 0xBF, 0xF1, 0x2F, 0xFF,
+    0xC1, 0x94, 0xD7, 0x99, 0x95, 0x8F, 0xF9, 0xD7, 0x0D, 0x9D, 0xFF, 0xC2, 0x91, 0x43, 0xD3, 0x5E,
+    0xF3, 0xD1, 0x0D, 0xC3, 0x98, 0xD4, 0x90, 0x7B, 0x0B, 0x00, 0x90, 0x95, 0xD5, 0x86, 0x83, 0x01,
+    0x50, 0x10, 0x07, 0x96, 0x05, 0x41, 0x03, 0x44, 0x8E, 0xD3, 0xEF, 0xF4, 0x04, 0x00, 0xC1, 0x99,
+    0xCA, 0x44, 0x80, 0xC5, 0x99, 0xC2, 0xCE, 0x44, 0xD5, 0xE2, 0x00, 0xDF, 0xF2, 0x0D, 0xFF, 0xC2,
+    0x10, 0xD3, 0x2A, 0xEF, 0xEA, 0x20, 0x9A, 0x3F, 0xBF, 0xBF, 0x8B, 0xBF, 0x8D, 0xC8, 0xCE, 0x54,
+    0xCE, 0xC8, 0x88, 0xC8, 0x58, 0xC8, 0x87, 0xCE, 0xCF, 0xC3, 0x14, 0xC3, 0xCF, 0xCE, 0x87, 0x41,
+    0x16, 0x41, 0xA7, 0xC8, 0xCE, 0x54, 0xCE, 0xC8, 0x88, 0xC8, 0x58, 0xC8, 0x87, 0xCE, 0xCF, 0xC3,
+    0x14, 0xC3, 0xCF, 0xCE, 0x87, 0x41, 0x16, 0x41, 0xBF, 0xBF, 0x99, 0x41, 0x80, 0x41, 0xC0, 0x43,
+    0xCA, 0xC1, 0xC0, 0x43, 0xCA, 0xC1, 0x99, 0xCF, 0xCA, 0x83, 0xCF, 0xCA, 0x97, 0xD4, 0x01, 0xFF,
+    0x0F, 0xF0, 0x1F, 0xCF, 0x98, 0xC0, 0x84, 0xC0, 0x92, 0xC8, 0xC8, 0x8A, 0xD1, 0x89, 0xFD, 0x83,
+    0xC3, 0xCF, 0xCE, 0x88, 0x43, 0x88, 0x42, 0xC6, 0xC0, 0x45, 0xC8, 0x88, 0xC8, 0xC8, 0x8A, 0xD1,
+    0x9F, 0xE0, 0x83, 0xCE, 0xC8, 0x04, 0x84, 0x01, 0x8A, 0xD2, 0x1F, 0xF3, 0x0F, 0xCF, 0x08, 0x8C,
+    0xC1, 0x83, 0xD1, 0x0C, 0xF6, 0x97, 0x42, 0xCA, 0x82, 0xC9, 0xCF, 0xCA, 0x99, 0xCA, 0xC1, 0x82,
+    0xC5, 0xCF, 0xCD, 0x8E, 0x14, 0xBF, 0xBF, 0x97, 0xCE, 0xCF, 0xC3, 0x93, 0xC3, 0xCF, 0xCE, 0x87,
+    0xC8, 0x58, 0xC8, 0x09, 0xC8, 0xCE, 0x93, 0xCE, 0xC8, 0x3F, 0x8E, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF,
+    0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xAF, 0xD3, 0xEF, 0xF4, 0x04, 0x00, 0xC1, 0x99, 0xCA, 0x43,
+    0xD1, 0xC0, 0x07, 0x99, 0xD3, 0x4F, 0xFF, 0x90, 0x04, 0xC5, 0x99, 0xD3, 0xAF, 0xE5, 0x00, 0x6F,
+    0xCA, 0x99, 0xD3, 0xEC, 0x2B, 0xF3, 0xFF, 0xCE, 0x99, 0xD2, 0x81, 0x0B, 0x54, 0x9C, 0xC5, 0x06,
+    0xC5, 0x99, 0xCD, 0xC1, 0x83, 0xC1, 0xCD, 0x99, 0xD3, 0xFD, 0x51, 0x01, 0x5D, 0xCF, 0x3F, 0xBF,
+    0xBF, 0xA7, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0x83, 0x57, 0xAE, 0x3F, 0x86, 0x57, 0x2F, 0x57, 0x3F,
+    0xBF, 0xBF, 0x8A, 0xD2, 0xF7, 0xEF, 0xE7, 0xCF, 0x9B, 0xD2, 0x70, 0xFF, 0xF0, 0xC7, 0x9B, 0xD2,
+    0x10, 0x40, 0x40, 0xC1, 0x9B, 0xD2, 0x40, 0x30, 0xEE, 0xCF, 0x9B, 0xD2, 0xC1, 0x00, 0x01, 0xCC,
+    0x9B, 0xD2, 0xFE, 0xE0, 0x30, 0xC4, 0x9B, 0xD2, 0x10, 0x40, 0x40, 0xC1, 0x9B, 0xD2, 0x70, 0xFF,
+    0xF0, 0xC7, 0x9B, 0xD2, 0xF7, 0xEF, 0xE7, 0xCF, 0x3F, 0xBF, 0xBF, 0x9D, 0xBF, 0x89, 0xC4, 0xCB,
+    0x57, 0xCB, 0xC4, 0x85, 0xC8, 0x5B, 0xC8, 0x83, 0xD1, 0x4F, 0xF7, 0xC1, 0x15, 0xD1, 0x17, 0xFF,
+    0xC4, 0x82, 0xD1, 0xBF, 0x70, 0x57, 0xD1, 0x07, 0xFB, 0x82, 0x41, 0xC1, 0x98, 0xC1, 0xCF, 0xCF,
+    0x84, 0x01, 0x97, 0xC0, 0xAC, 0x19, 0xAC, 0x57, 0xAE, 0x19, 0xAC, 0x57, 0x8A, 0x19, 0x8B, 0xD2,
+    0x2A, 0xEF, 0xEA, 0xC2, 0x9A, 0xC2, 0xCE, 0x44, 0xCE, 0xC2, 0x99, 0xCA, 0x46, 0xCA, 0x99, 0xD3,
+    0xEF, 0xF4, 0x04, 0xFF, 0xCE, 0xA6, 0xD1, 0x8E, 0xFE, 0xC8, 0x90, 0xCA, 0x46, 0xD1, 0xA0, 0x00,
+    0xC8, 0x44, 0xC8, 0x8F, 0xC4, 0x85, 0xD4, 0x40, 0x00, 0xEF, 0x40, 0x4F, 0xCE, 0x8F, 0xCA, 0x85,
+    0xD4, 0xA0, 0x00, 0xBF, 0xB8, 0x61, 0x05, 0x8A, 0xD8, 0xEF, 0xF4, 0x04, 0xFF, 0xE0, 0x00, 0x3E,
+    0xFF, 0xFE, 0xC3, 0x9B, 0xD2, 0x01, 0x68, 0xBF, 0xCB, 0x8F, 0xCA, 0x46, 0xD4, 0xA0, 0x00, 0xEF,
+    0x40, 0x4F, 0xCE, 0x8F, 0xC2, 0xCE, 0x83, 0xD2, 0xE2, 0x00, 0x08, 0x44, 0xC8, 0x8B, 0xC1, 0x03,
+    0xD2, 0x2A, 0xEF, 0xEA, 0xC2, 0x04, 0xD1, 0x8E, 0xFE, 0xC8, 0x04, 0xC1, 0x84, 0xCB, 0xCF, 0xC7,
+    0x19, 0xC7, 0xCF, 0xCB, 0x82, 0xD1, 0x4F, 0xF7, 0xC1, 0x94, 0xD1, 0x17, 0xFF, 0xC4, 0x04, 0xC8,
+    0x5B, 0xC8, 0x06, 0xC4, 0xCB, 0x96, 0xCB, 0xC4, 0x3F, 0x8A, 0xBF, 0x89, 0xC4, 0xCB, 0x57, 0xCB,
+    0xC4, 0x85, 0xC8, 0x5B, 0xC8, 0x83, 0xD1, 0x4F, 0xF7, 0xC1, 0x15, 0xD1, 0x17, 0xFF, 0xC4, 0x82,
+    0xD1, 0xBF, 0x70, 0x57, 0xD1, 0x07, 0xFB, 0x82, 0x41, 0xC1, 0x98, 0xC1, 0xCF, 0xCF, 0x84, 0x01,
+    0x97, 0xC0, 0xBF, 0xBF, 0xBF, 0x9D, 0x19, 0xBF, 0x94, 0xD1, 0x7F, 0xFA, 0x9E, 0xD1, 0xDF, 0xF4,
+    0x9D, 0xD1, 0x5F, 0xFC, 0x11, 0x8C, 0xD1, 0xCF, 0xF5, 0x9D, 0xD8, 0x4F, 0xFD, 0x56, 0x61, 0x00,
+    0x0F, 0xF0, 0x00, 0xFF, 0x90, 0xD3, 0xBF, 0xF7, 0xDF, 0xF2, 0x99, 0xD1, 0x3F, 0xFE, 0xC0, 0x9D,
+    0xD1, 0x9F, 0xF8, 0x88, 0xC8, 0xC8, 0xC8, 0x91, 0x42, 0xD2, 0xB9, 0xEF, 0xFA, 0x83, 0x44, 0x92,
+    0x45, 0x83, 0xC8, 0xC8, 0xC8, 0x9F, 0x02, 0x91, 0xD3, 0x66, 0x66, 0x6E, 0xFF, 0xC7, 0x95, 0xC1,
+    0x07, 0xD1, 0xDF, 0xF2, 0x8C, 0xC1, 0x84, 0xCB, 0xCF, 0xC7, 0x19, 0xC7, 0xCF, 0xCB, 0x82, 0xD1,
+    0x4F, 0xF7, 0xC1, 0x94, 0xD1, 0x17, 0xFF, 0xC4, 0x04, 0xC8, 0x5B, 0xC8, 0x06, 0xC4, 0xCB, 0x96,
+    0xCB, 0xC4, 0x3F, 0x8A, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0x83, 0x57, 0xAE, 0x3F, 0x86, 0x57, 0x2F,
+    0x57, 0x3F, 0xBF, 0xBF, 0x8A, 0xD2, 0xF7, 0xEF, 0xE7, 0xCF, 0x9B, 0xD2, 0x70, 0xFF, 0xF0, 0xC7,
+    0x9B, 0xD2, 0x10, 0x40, 0x40, 0xC1, 0x9B, 0xD2, 0x40, 0x30, 0xEE, 0xCF, 0x9B, 0xD2, 0xC1, 0x00,
+    0x01, 0xCC, 0x9B, 0xD2, 0xFE, 0xE0, 0x30, 0xC4, 0x9B, 0xD2, 0x10, 0x40, 0x40, 0xC1, 0x9B, 0xD2,
+    0x70, 0xFF, 0xF0, 0xC7, 0x9B, 0xD2, 0xF7, 0xEF, 0xE7, 0xCF, 0x3F, 0xBF, 0xBF, 0x9D, 0xBF, 0x89,
+    0xC4, 0xCB, 0x57, 0xCB, 0xC4, 0x85, 0xC8, 0x5B, 0xC8, 0x83, 0xD1, 0x4F, 0xF7, 0xC1, 0x15, 0xD1,
+    0x17, 0xFF, 0xC4, 0x82, 0xCB, 0xCF, 0xC7, 0x19, 0xC7, 0xCF, 0xCB, 0x82, 0x41, 0xC1, 0x43, 0xCE,
+    0xC8, 0x82, 0xD1, 0x8E, 0xFE, 0xC8, 0x82, 0xD4, 0x8E, 0xFE, 0x80, 0x01, 0xFF, 0x84, 0xC0, 0x45,
+    0xD1, 0x80, 0x08, 0x44, 0xD1, 0x80, 0x08, 0x44, 0xC8, 0xC0, 0xC0, 0x89, 0x01, 0xD9, 0x4F, 0xE0,
+    0x0E, 0xF4, 0x04, 0xFE, 0x00, 0xEF, 0x40, 0x4F, 0xCE, 0x8D, 0xD9, 0x0F, 0xF0, 0x0F, 0xF0, 0x00,
+    0x44, 0x00, 0xFF, 0x00, 0x0F, 0xCF, 0x97, 0x03, 0x9C, 0xD1, 0x18, 0x88, 0x9E, 0xD1, 0x2F, 0xFF,
+    0x9E, 0xC1, 0xC8, 0x98, 0xD9, 0x4F, 0xE0, 0x0E, 0xF4, 0x04, 0xFE, 0x00, 0xEF, 0x40, 0x4F, 0xCE,
+    0x8B, 0x43, 0xD1, 0x80, 0x08, 0x44, 0xD1, 0x80, 0x08, 0x44, 0xC8, 0x8D, 0xCE, 0xC8, 0x03, 0xD1,
+    0x8E, 0xFE, 0xC8, 0x03, 0xD2, 0x8E, 0xFE, 0x80, 0x89, 0x1A, 0xBF, 0xB4, 0x55, 0xB0, 0x18, 0xBF,
+    0x90, 0x4A, 0xBB, 0x18, 0x86, 0xC1, 0x98, 0xC1, 0x84, 0xCB, 0xCF, 0xC7, 0x98, 0xC7, 0xCF, 0xCB,
+    0x82, 0xD1, 0x4F, 0xF7, 0xC1, 0x94, 0xD1, 0x17, 0xFF, 0xC4, 0x04, 0xC8, 0x5B, 0xC8, 0x06, 0xC4,
+    0xCB, 0x96, 0xCB, 0xC4, 0x3F, 0x8A, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF,
+    0xA4, 0x5B, 0xAD, 0x02, 0x84, 0xD3, 0x70, 0x00, 0x8E, 0xFE, 0xC8, 0x03, 0x98, 0xC8, 0x44, 0xC8,
+    0x8F, 0x42, 0x01, 0x46, 0xD2, 0x10, 0xBF, 0xB0, 0xC1, 0x45, 0x99, 0x48, 0x8E, 0x02, 0xD4, 0x4F,
+    0xFF, 0x70, 0x00, 0x17, 0x90, 0x02, 0x44, 0xD4, 0xB0, 0x0F, 0xF7, 0x10, 0x00, 0xC7, 0x94, 0x05,
+    0x44, 0xCB, 0xC0, 0xC1, 0x8F, 0x42, 0x01, 0x46, 0xC1, 0xC0, 0xCB, 0x90, 0xCE, 0x85, 0x03, 0xD1,
+    0x8F, 0xF7, 0x04, 0xC7, 0x83, 0xCE, 0x86, 0xC8, 0x8C, 0xD2, 0xF7, 0x10, 0x17, 0x45, 0xC8, 0x08,
+    0xC8, 0xCE, 0x55, 0xCE, 0xC8, 0x3F, 0xBF, 0x92, 0xBF, 0x91, 0xD5, 0x15, 0x9C, 0xEF, 0xFE, 0xC9,
+    0x51, 0x94, 0xC2, 0xC9, 0x4B, 0xC9, 0xC2, 0x91, 0xD8, 0x8F, 0xFF, 0xB7, 0x31, 0x00, 0x13, 0x7B,
+    0xFF, 0xF8, 0x8E, 0xD2, 0x2C, 0xFF, 0x92, 0x09, 0xD2, 0x29, 0xFF, 0xC2, 0x8B, 0xD1, 0x3E, 0xFC,
+    0xC3, 0x0D, 0xD1, 0x3C, 0xFE, 0xC3, 0x89, 0xDC, 0x2E, 0xFA, 0x10, 0x00, 0x17, 0xBD, 0xFF, 0xDB,
+    0x71, 0x00, 0x01, 0xAF, 0xE2, 0x88, 0xCC, 0xCF, 0xCA, 0x03, 0xC8, 0x49, 0xC8, 0x03, 0xCA, 0xCF,
+    0xCC, 0x87, 0xDD, 0x8F, 0xC1, 0x00, 0x2C, 0xFF, 0xB5, 0x20, 0x02, 0x5B, 0xFF, 0xC2, 0x00, 0x1C,
+    0xF8, 0x85, 0xD4, 0x2F, 0xF3, 0x00, 0x2E, 0xFC, 0xC3, 0x07, 0xD4, 0x3C, 0xFE, 0x20, 0x03, 0xFF,
+    0xC2, 0x84, 0xD4, 0x9F, 0x90, 0x00, 0xCF, 0xB1, 0x09, 0xD4, 0x1B, 0xFC, 0x00, 0x09, 0xF9, 0x84,
+    0xD3, 0xBF, 0x20, 0x08, 0xFC, 0xC1, 0x0B, 0xD3, 0x1C, 0xF8, 0x00, 0x2F, 0xCB, 0x06, 0xC1, 0xC0,
+    0x82, 0xC3, 0x0D, 0xC3, 0x82, 0xC0, 0xC1, 0x0C, 0xC1, 0x0F, 0xC1, 0x3B, 0xD2, 0x2A, 0xEF, 0xEA,
+    0xC2, 0x9A, 0xC2, 0xCE, 0x44, 0xCE, 0xC2, 0x99, 0xCA, 0x46, 0xCA, 0x99, 0xD3, 0xEF, 0xF4, 0x04,
+    0xFF, 0xCE, 0x99, 0xD3, 0x44, 0x40, 0x00, 0xFF, 0xCF, 0x20, 0xA0, 0xD1, 0x1A, 0xFF, 0xC5, 0x9C,
+    0xD1, 0x1C, 0xFF, 0xC5, 0x1D, 0xD1, 0x3D, 0xFF, 0xC5, 0x1D, 0xD1, 0x4E, 0xFF, 0xC5, 0x1D, 0xD1,
+    0x6F, 0xFF, 0xC5, 0x1E, 0x48, 0xBF, 0xA0, 0x3F, 0xBF, 0xBF, 0x86, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF,
+    0xBF, 0xBF, 0xBF, 0xBF, 0x84, 0xD2, 0x2A, 0x90, 0x11, 0xC2, 0x9A, 0xD3, 0x2E, 0xF2, 0x00, 0xBE,
+    0xC2, 0x99, 0xD3, 0xAF, 0xB0, 0x02, 0xFF, 0xCA, 0x99, 0xD3, 0xEF, 0x4B, 0xF3, 0xFF, 0xCE, 0x99,
+    0xD3, 0x46, 0xBF, 0xF1, 0xFF, 0xCF, 0x1B, 0xD3, 0x8F, 0xF9, 0xD0, 0x0D, 0x9A, 0xD3, 0xEF, 0xF2,
+    0x70, 0x07, 0x99, 0xD3, 0x6F, 0xFA, 0xC2, 0x0A, 0xC2, 0x99, 0xD3, 0xCF, 0xC8, 0xF2, 0xAF, 0x9A,
+    0xD3, 0xFB, 0x10, 0x0A, 0xFF, 0xCF, 0x99, 0xD1, 0x90, 0x00, 0xCA, 0x43, 0x3E, 0x44, 0xD1, 0x20,
+    0x0D, 0xBD, 0x3F, 0xBF, 0xBF, 0x86, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF,
+    0xBF, 0x91, 0xCB, 0xCB, 0xCB, 0x9F, 0xD3, 0xDF, 0xFB, 0x8B, 0x00, 0xC2, 0x99, 0xD3, 0x6F, 0xFF,
+    0xE5, 0x00, 0xC3, 0x9C, 0xD2, 0xE3, 0x00, 0xA6, 0x99, 0xD3, 0xDF, 0xC6, 0x74, 0xAF, 0xCD, 0x99,
+    0xD3, 0xFB, 0x1F, 0xF5, 0xFF, 0xCF, 0x99, 0xD3, 0x80, 0x0B, 0x54, 0xFF, 0xCE, 0x99, 0xC5, 0x06,
+    0xC5, 0x99, 0xCD, 0xC1, 0x83, 0xC1, 0xCD, 0x99, 0xD3, 0xFD, 0x51, 0x01, 0x5D, 0xCF, 0x3F, 0xBF,
+    0xBF, 0xA1, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF, 0xD7, 0x9E, 0xFF, 0x90, 0x2A,
+    0xEE, 0x64, 0xDF, 0xC4, 0x92, 0x43, 0xD5, 0x92, 0xEF, 0xF4, 0x00, 0x1D, 0xFF, 0xC6, 0x96, 0xD1,
+    0xAF, 0xFA, 0x03, 0xD1, 0x5F, 0xFE, 0xC1, 0x95, 0xD5, 0xEF, 0xFE, 0xFB, 0x7F, 0xFD, 0xFF, 0xC4,
+    0x90, 0xD8, 0x48, 0xFF, 0x94, 0x44, 0xBF, 0xFB, 0xFF, 0x34, 0x41, 0x12, 0xD6, 0x6F, 0xF9, 0x00,
+    0x0B, 0xFF, 0x46, 0x67, 0xC1, 0x14, 0x86, 0xD3, 0xE5, 0x00, 0xAF, 0xE2, 0x99, 0xD3, 0xA3, 0x00,
+    0xAF, 0xFF, 0xCC, 0x98, 0xD4, 0x36, 0x00, 0xE6, 0x6E, 0xFF, 0xC3, 0x96, 0xD5, 0x4E, 0x40, 0xA4,
+    0x00, 0xBF, 0xF4, 0x95, 0xD4, 0x6F, 0xF5, 0xAF, 0x80, 0x1D, 0x98, 0x42, 0xCA, 0x04, 0x41, 0xCE,
+    0xC1, 0x98, 0xCF, 0xC4, 0x84, 0xC6, 0x13, 0x86, 0xD2, 0xE7, 0x10, 0x0C, 0xC4, 0x3F, 0xBF, 0xBF,
+    0x9F,
+};
+
+static void decode_rle_stream_1296(u8 *out_1296, u32 idx) {
+    const u8 *src = kProIconRleBlob + kProIconRleMeta[idx].off;
+    u32 src_len = (u32)kProIconRleMeta[idx].len;
+    u32 si = 0u;
+    u32 pos = 0u;
+
+    while (si < src_len && pos < 1296u) {
+        u32 b = (u32)src[si++];
+        if (b < 0x40u) {
+            u32 run = b + 1u;
+            if (pos + run > 1296u) { run = 1296u - pos; }
+            for (u32 k = 0u; k < run; k++) { out_1296[pos++] = 0u; }
+        } else if (b < 0x80u) {
+            u32 run = (b - 0x40u) + 1u;
+            if (pos + run > 1296u) { run = 1296u - pos; }
+            for (u32 k = 0u; k < run; k++) { out_1296[pos++] = 15u; }
+        } else if (b < 0xC0u) {
+            u32 run = (b - 0x80u) + 2u;
+            if (pos + run > 1296u) { run = 1296u - pos; }
+            for (u32 k = 0u; k < run; k++) {
+                out_1296[pos] = (pos >= 36u) ? out_1296[pos - 36u] : 0u;
+                pos++;
+            }
+        } else if (b < 0xD0u) {
+            out_1296[pos++] = (u8)(b & 0x0Fu);
+        } else {
+            u32 pairs = (b - 0xD0u) + 1u;
+            for (u32 k = 0u; k < pairs && si < src_len && pos < 1296u; k++) {
+                u32 p = (u32)src[si++];
+                out_1296[pos++] = (u8)((p >> 4) & 0x0Fu);
+                if (pos < 1296u) {
+                    out_1296[pos++] = (u8)(p & 0x0Fu);
+                }
+            }
+        }
+    }
+    while (pos < 1296u) {
+        out_1296[pos++] = 0u;
+    }
+}
+
+/* Decode icon `idx` (handling depth-1 XOR parent) into `cov_2592[0..1295]`,
+ * using `cov_2592[1296..2591]` as scratch when parent != 0xFF. */
+static void decode_icon_36x36(u8 *cov_2592, u32 idx) {
+    u32 parent = (u32)kProIconRleMeta[idx].parent;
+    if (parent < PRO_ICON_DRAWN_COUNT) {
+        decode_rle_stream_1296(cov_2592, parent);
+        u8 *delta = cov_2592 + 1296u;
+        decode_rle_stream_1296(delta, idx);
+        for (u32 i = 0u; i < 1296u; i++) {
+            cov_2592[i] ^= delta[i];
+        }
+    } else {
+        decode_rle_stream_1296(cov_2592, idx);
+    }
+}
+
+/* Streaming 1-row state for tiny edge dims (w < 36 || h < 36, e.g. 1x1) with zero .bss */
+typedef struct {
+    const u8 *src;
+    u32 src_len;
+    u32 si;
+    u32 run_rem;
+    u8  run_mode; /* 0=zero, 1=solid15, 2=prev_row, 3=pairs */
+    u8  has_lo;
+    u8  lo_nib;
+    u8  prev_row[36];
+} RleRowStepper;
+
+static void stepper_init(RleRowStepper *st, u32 idx) {
+    st->src = kProIconRleBlob + kProIconRleMeta[idx].off;
+    st->src_len = (u32)kProIconRleMeta[idx].len;
+    st->si = 0u;
+    st->run_rem = 0u;
+    st->run_mode = 0u;
+    st->has_lo = 0u;
+    st->lo_nib = 0u;
+    for (u32 i = 0u; i < 36u; i++) { st->prev_row[i] = 0u; }
+}
+
+static u8 stepper_next(RleRowStepper *st, u32 col) {
+    u8 v = 0u;
+    if (st->has_lo) {
+        st->has_lo = 0u;
+        v = st->lo_nib;
+        st->prev_row[col] = v;
+        return v;
+    }
+    while (st->run_rem == 0u) {
+        if (st->si >= st->src_len) {
+            st->prev_row[col] = 0u;
+            return 0u;
+        }
+        u32 b = (u32)st->src[st->si++];
+        if (b < 0x40u) {
+            st->run_mode = 0u;
+            st->run_rem = b + 1u;
+        } else if (b < 0x80u) {
+            st->run_mode = 1u;
+            st->run_rem = (b - 0x40u) + 1u;
+        } else if (b < 0xC0u) {
+            st->run_mode = 2u;
+            st->run_rem = (b - 0x80u) + 2u;
+        } else if (b < 0xD0u) {
+            v = (u8)(b & 0x0Fu);
+            st->prev_row[col] = v;
+            return v;
+        } else {
+            st->run_mode = 3u;
+            st->run_rem = (b - 0xD0u) + 1u;
+        }
+    }
+    st->run_rem--;
+    if (st->run_mode == 0u) {
+        v = 0u;
+    } else if (st->run_mode == 1u) {
+        v = 15u;
+    } else if (st->run_mode == 2u) {
+        v = st->prev_row[col];
+    } else {
+        u32 p = (st->si < st->src_len) ? (u32)st->src[st->si++] : 0u;
+        v = (u8)((p >> 4) & 0x0Fu);
+        st->lo_nib = (u8)(p & 0x0Fu);
+        st->has_lo = 1u;
+    }
+    st->prev_row[col] = v;
+    return v;
+}
+
+__attribute__((noinline))
+static void raster_small_streaming(u32 idx, u32 *dst, u32 w, u32 h, const u32 *lut16) {
+    RleRowStepper st_cur;
+    RleRowStepper st_par;
+    u32 parent = (u32)kProIconRleMeta[idx].parent;
+    u32 has_par = (parent < PRO_ICON_DRAWN_COUNT) ? 1u : 0u;
+    u8 row_cov[36];
+
+    stepper_init(&st_cur, idx);
+    if (has_par) { stepper_init(&st_par, parent); }
+
+    u32 cur_sy = 0u;
+    for (u32 y = 0u; y < h; y++) {
+        u32 target_sy = ((y * 2u + 1u) * 36u) / (h * 2u);
+        if (target_sy > 35u) { target_sy = 35u; }
+        while (cur_sy <= target_sy) {
+            for (u32 c = 0u; c < 36u; c++) {
+                u8 v = stepper_next(&st_cur, c);
+                if (has_par) { v ^= stepper_next(&st_par, c); }
+                row_cov[c] = v;
+            }
+            cur_sy++;
+        }
+        u32 *out_row = dst + y * w;
+        for (u32 x = 0u; x < w; x++) {
+            u32 sx = ((x * 2u + 1u) * 36u) / (w * 2u);
+            if (sx > 35u) { sx = 35u; }
+            out_row[x] = lut16[row_cov[sx]];
+        }
+    }
+}
+
+/* Bilinear upscale of in-place packed 36x36 (648 B at dst[0..161]) bottom-to-top
+ * for all w >= 36 && h >= 36 (e.g. 58x58 LCD, 72x72 EVF, 128x128). Zero overlap! */
+__attribute__((noinline))
+static void scale_packed36_to_abgr(u32 *dst, u32 w, u32 h, const u32 *lut16) {
+    const u8 *packed = (const u8 *)dst;
+    u8 r0[36];
+    u8 r1[36];
+
+    for (u32 y = h; y > 0u; ) {
+        y--;
+        /* Map destination pixel center to source 36x36 Q8 coordinate */
+        u32 cy_q8 = ((y * 2u + 1u) * (36u * 128u)) / h;
+        u32 sy_q8 = (cy_q8 > 128u) ? (cy_q8 - 128u) : 0u;
+        u32 sy0 = sy_q8 >> 8;
+        u32 wy  = sy_q8 & 0xFFu;
+        if (sy0 >= 35u) { sy0 = 35u; wy = 0u; }
+        u32 sy1 = (sy0 < 35u) ? (sy0 + 1u) : 35u;
+
+        /* Unpack both source rows onto stack before writing dst row y */
+        const u8 *p0 = packed + sy0 * 18u;
+        const u8 *p1 = packed + sy1 * 18u;
+        for (u32 c = 0u; c < 18u; c++) {
+            u32 b0 = (u32)p0[c];
+            u32 b1 = (u32)p1[c];
+            r0[c * 2u]      = (u8)(b0 & 0x0Fu);
+            r0[c * 2u + 1u] = (u8)((b0 >> 4) & 0x0Fu);
+            r1[c * 2u]      = (u8)(b1 & 0x0Fu);
+            r1[c * 2u + 1u] = (u8)((b1 >> 4) & 0x0Fu);
+        }
+
+        u32 wy0 = 256u - wy;
+        u32 *out_row = dst + y * w;
+        for (u32 x = 0u; x < w; x++) {
+            u32 cx_q8 = ((x * 2u + 1u) * (36u * 128u)) / w;
+            u32 sx_q8 = (cx_q8 > 128u) ? (cx_q8 - 128u) : 0u;
+            u32 sx0 = sx_q8 >> 8;
+            u32 wx  = sx_q8 & 0xFFu;
+            if (sx0 >= 35u) { sx0 = 35u; wx = 0u; }
+            u32 sx1 = (sx0 < 35u) ? (sx0 + 1u) : 35u;
+            u32 wx0 = 256u - wx;
+
+            u32 top = (u32)r0[sx0] * wx0 + (u32)r0[sx1] * wx;
+            u32 bot = (u32)r1[sx0] * wx0 + (u32)r1[sx1] * wx;
+            u32 cov4 = (top * wy0 + bot * wy + 32768u) >> 16;
+            if (cov4 > 15u) { cov4 = 15u; }
+            out_row[x] = lut16[cov4];
+        }
+    }
+}
+
+static void decode_root_to_abgr36(u32 *dst, u32 idx, const u32 *lut16) {
+    const u8 *src = kProIconRleBlob + kProIconRleMeta[idx].off;
+    u32 src_len = (u32)kProIconRleMeta[idx].len;
+    u32 solid = lut16[15];
+    u32 si = 0u;
+    u32 pos = 0u;
+
+    while (si < src_len && pos < 1296u) {
+        u32 b = (u32)src[si++];
+        if (b < 0x40u) {
+            u32 end = pos + b + 1u;
+            if (end > 1296u) { end = 1296u; }
+            while (pos < end) { dst[pos++] = 0u; }
+        } else if (b < 0x80u) {
+            u32 end = pos + (b - 0x40u) + 1u;
+            if (end > 1296u) { end = 1296u; }
+            while (pos < end) { dst[pos++] = solid; }
+        } else if (b < 0xC0u) {
+            u32 end = pos + (b - 0x80u) + 2u;
+            if (end > 1296u) { end = 1296u; }
+            while (pos < end) {
+                dst[pos] = (pos >= 36u) ? dst[pos - 36u] : 0u;
+                pos++;
+            }
+        } else if (b < 0xD0u) {
+            dst[pos++] = lut16[b & 0x0Fu];
+        } else {
+            u32 pairs = (b - 0xD0u) + 1u;
+            for (u32 k = 0u; k < pairs && si < src_len && pos < 1296u; k++) {
+                u32 p = (u32)src[si++];
+                dst[pos++] = lut16[(p >> 4) & 0x0Fu];
+                if (pos < 1296u) {
+                    dst[pos++] = lut16[p & 0x0Fu];
+                }
+            }
+        }
+    }
+    while (pos < 1296u) {
+        dst[pos++] = 0u;
+    }
+}
+
+/* 5x7 letters for value badges and the film rail. Mbps keeps its lower case. */
+static const u8 *badge_glyph(char c) {
+    return c == 'b' ? g_pro_font5x7[PRO_GLYPH_B] :
+           c == 'p' ? g_pro_font5x7[PRO_GLYPH_P] :
+           c == 's' ? g_pro_font5x7[PRO_GLYPH_S] : pro_glyph5x7(c);
+}
+
+/* Film labels RA, FC, W+, 3D, NA and NR, drawn by tools/gen_artwork.py for a 58x50 area.
+ * 4-bit coverage with the even x in the high nibble, 1,450 bytes each. */
+static const u8 kProFsCanisters58x50_rows[155][29] = {
+    {0, 0, 0, 0, 0, 0, 0, 0, 8, 255, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 75, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 180, 0, 0, 0, 0, 0},
+    {8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 0},
+    {79, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 0, 0, 0, 0},
+    {191, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 251, 0, 0, 0, 0},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 8, 136, 136, 114},
+    {255, 255, 255, 0, 0, 0, 0, 0, 21, 175, 255, 255, 255, 255, 255, 255, 128, 0, 0, 143, 255, 255, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 3, 223, 255, 255, 255, 255, 255, 80, 0, 0, 95, 255, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 29, 255, 255, 255, 255, 255, 16, 0, 0, 31, 255, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 3, 255, 255, 255, 255, 253, 0, 0, 0, 13, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 175, 255, 255, 255, 250, 0, 0, 0, 10, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 177, 0, 0, 95, 255, 255, 255, 247, 0, 0, 0, 7, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 251, 0, 0, 31, 255, 255, 255, 243, 0, 0, 0, 3, 255, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 0, 0, 15, 255, 255, 255, 240, 0, 5, 0, 0, 255, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 254, 0, 0, 15, 255, 255, 255, 192, 0, 9, 0, 0, 207, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 246, 0, 0, 63, 255, 255, 255, 128, 0, 14, 0, 0, 143, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 8, 136, 135, 48, 0, 0, 127, 255, 255, 255, 80, 0, 47, 32, 0, 95, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 239, 255, 255, 255, 32, 0, 79, 64, 0, 47, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 9, 255, 255, 255, 254, 0, 0, 127, 112, 0, 14, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 127, 255, 255, 255, 251, 0, 0, 159, 144, 0, 11, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 9, 255, 255, 255, 255, 247, 0, 0, 207, 192, 0, 7, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 8, 136, 0, 0, 8, 255, 255, 255, 255, 244, 0, 0, 239, 224, 0, 4, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 64, 0, 3, 255, 255, 255, 255, 241, 0, 0, 34, 32, 0, 1, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 144, 0, 0, 223, 255, 255, 255, 192, 0, 0, 0, 0, 0, 0, 207, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 224, 0, 0, 143, 255, 255, 255, 144, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 255, 244, 0, 0, 63, 255, 255, 255, 96, 0, 0, 0, 0, 0, 0, 111, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 249, 0, 0, 13, 255, 255, 255, 48, 0, 0, 0, 0, 0, 0, 63, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 254, 0, 0, 8, 255, 255, 254, 0, 0, 12, 221, 220, 0, 0, 14, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 64, 0, 3, 255, 255, 251, 0, 0, 31, 255, 255, 16, 0, 11, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 128, 0, 0, 223, 255, 248, 0, 0, 63, 255, 255, 48, 0, 8, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 208, 0, 0, 143, 255, 245, 0, 0, 95, 255, 255, 80, 0, 5, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 0, 0, 15, 255, 255, 244, 0, 0, 63, 255, 242, 0, 0, 143, 255, 255, 128, 0, 2, 255, 255, 255, 8, 136, 136, 114},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 250, 81, 0, 1, 90, 255, 255, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 253, 48, 0, 0, 0, 0, 61, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 209, 0, 0, 0, 0, 0, 1, 223, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 48, 0, 0, 0, 0, 0, 0, 63, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 250, 0, 0, 0, 0, 0, 0, 0, 10, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 245, 0, 0, 27, 255, 251, 16, 0, 5, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 241, 0, 0, 191, 255, 255, 176, 0, 1, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 240, 0, 0, 255, 255, 255, 244, 68, 68, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 240, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 240, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 2, 34, 34, 34, 34, 255, 255, 255, 240, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 13, 221, 221, 221, 221, 255, 255, 255, 240, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 240, 0, 0, 255, 255, 255, 244, 68, 68, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 241, 0, 0, 191, 255, 255, 176, 0, 1, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 250, 0, 0, 0, 0, 0, 0, 0, 10, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 48, 0, 0, 0, 0, 0, 0, 63, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 209, 0, 0, 0, 0, 0, 1, 223, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 253, 48, 0, 0, 0, 0, 61, 255, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 250, 81, 0, 1, 90, 255, 255, 255, 255, 255, 8, 136, 136, 114},
+    {255, 255, 241, 0, 0, 255, 255, 80, 0, 8, 255, 253, 0, 0, 79, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 243, 0, 0, 239, 255, 16, 0, 4, 255, 251, 0, 0, 111, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 245, 0, 0, 207, 253, 0, 0, 1, 255, 249, 0, 0, 143, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 247, 0, 0, 175, 249, 0, 0, 0, 207, 247, 0, 0, 175, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 248, 0, 0, 143, 246, 0, 0, 0, 159, 245, 0, 0, 191, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 250, 0, 0, 111, 242, 0, 0, 0, 95, 243, 0, 0, 223, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 252, 0, 0, 79, 224, 0, 0, 0, 31, 241, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 254, 0, 0, 47, 160, 0, 0, 0, 13, 224, 0, 2, 255, 255, 255, 255, 217, 153, 155, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 16, 0, 15, 112, 0, 0, 0, 9, 192, 0, 4, 255, 255, 255, 255, 144, 0, 6, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 48, 0, 14, 48, 0, 0, 0, 6, 176, 0, 6, 255, 255, 255, 255, 144, 0, 6, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 80, 0, 11, 0, 0, 32, 0, 2, 144, 0, 8, 255, 255, 255, 255, 144, 0, 6, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 112, 0, 6, 0, 0, 99, 0, 0, 80, 0, 10, 255, 255, 216, 136, 80, 0, 3, 136, 139, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 128, 0, 1, 0, 0, 151, 0, 0, 16, 0, 11, 255, 255, 176, 0, 0, 0, 0, 0, 8, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 160, 0, 0, 0, 0, 218, 0, 0, 0, 0, 13, 255, 255, 176, 0, 0, 0, 0, 0, 8, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 192, 0, 0, 0, 1, 254, 0, 0, 0, 0, 15, 255, 255, 176, 0, 0, 0, 0, 0, 8, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 224, 0, 0, 0, 5, 255, 32, 0, 0, 0, 47, 255, 255, 176, 0, 0, 0, 0, 0, 8, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 241, 0, 0, 0, 8, 255, 96, 0, 0, 0, 79, 255, 255, 216, 136, 80, 0, 3, 136, 139, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 243, 0, 0, 0, 12, 255, 144, 0, 0, 0, 111, 255, 255, 255, 255, 144, 0, 6, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 245, 0, 0, 0, 31, 255, 208, 0, 0, 0, 143, 255, 255, 255, 255, 144, 0, 6, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 247, 0, 0, 0, 79, 255, 241, 0, 0, 0, 175, 255, 255, 255, 255, 144, 0, 6, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 249, 0, 0, 0, 143, 255, 245, 0, 0, 0, 191, 255, 255, 255, 255, 217, 153, 155, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 251, 0, 0, 0, 191, 255, 248, 0, 0, 0, 223, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 252, 0, 0, 0, 255, 255, 252, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 254, 0, 0, 4, 255, 255, 255, 16, 0, 2, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 255, 16, 0, 7, 255, 255, 255, 64, 0, 4, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 255, 48, 0, 11, 255, 255, 255, 128, 0, 6, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 8, 136, 136, 114},
+    {255, 255, 255, 255, 255, 165, 16, 0, 21, 175, 255, 255, 255, 240, 0, 0, 0, 0, 1, 90, 255, 255, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 255, 211, 0, 0, 0, 0, 3, 223, 255, 255, 240, 0, 0, 0, 0, 0, 0, 61, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 253, 16, 0, 0, 0, 0, 0, 29, 255, 255, 240, 0, 0, 0, 0, 0, 0, 1, 223, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 243, 0, 0, 0, 0, 0, 0, 3, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 63, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 160, 0, 0, 0, 0, 0, 0, 0, 175, 255, 240, 0, 0, 0, 0, 0, 0, 0, 10, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 184, 136, 130, 191, 255, 177, 0, 0, 95, 255, 240, 0, 0, 255, 255, 251, 16, 0, 5, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 255, 255, 253, 255, 255, 251, 0, 0, 31, 255, 240, 0, 0, 255, 255, 255, 176, 0, 1, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 255, 240, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 255, 255, 255, 255, 255, 254, 0, 0, 15, 255, 240, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 255, 255, 255, 255, 255, 246, 0, 0, 63, 255, 240, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 255, 255, 248, 136, 135, 48, 0, 0, 127, 255, 240, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 255, 255, 242, 0, 0, 0, 0, 0, 239, 255, 240, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 255, 255, 242, 0, 0, 0, 0, 9, 255, 255, 240, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 255, 255, 242, 0, 0, 0, 0, 0, 239, 255, 240, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 255, 255, 248, 136, 135, 48, 0, 0, 127, 255, 240, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 255, 240, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 255, 255, 253, 255, 255, 251, 0, 0, 31, 255, 240, 0, 0, 255, 255, 255, 176, 0, 1, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 243, 0, 0, 0, 0, 0, 0, 3, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 63, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 253, 16, 0, 0, 0, 0, 0, 29, 255, 255, 240, 0, 0, 0, 0, 0, 0, 1, 223, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 255, 211, 0, 0, 0, 0, 3, 223, 255, 255, 240, 0, 0, 0, 0, 0, 0, 61, 255, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 255, 255, 165, 16, 0, 21, 175, 255, 255, 255, 240, 0, 0, 0, 0, 1, 90, 255, 255, 255, 255, 255, 8, 136, 136, 114},
+    {255, 255, 255, 0, 0, 8, 255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 128, 0, 0, 143, 255, 255, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 0, 0, 1, 255, 255, 255, 0, 0, 15, 255, 255, 255, 255, 80, 0, 0, 95, 255, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 0, 159, 255, 255, 0, 0, 15, 255, 255, 255, 255, 16, 0, 0, 31, 255, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 0, 63, 255, 255, 0, 0, 15, 255, 255, 255, 253, 0, 0, 0, 13, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 11, 255, 255, 0, 0, 15, 255, 255, 255, 250, 0, 0, 0, 10, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 4, 255, 255, 0, 0, 15, 255, 255, 255, 247, 0, 0, 0, 7, 255, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 0, 207, 255, 0, 0, 15, 255, 255, 255, 243, 0, 0, 0, 3, 255, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 0, 0, 95, 255, 0, 0, 15, 255, 255, 255, 240, 0, 5, 0, 0, 255, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 0, 0, 13, 255, 0, 0, 15, 255, 255, 255, 192, 0, 9, 0, 0, 207, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 0, 0, 7, 255, 0, 0, 15, 255, 255, 255, 128, 0, 14, 0, 0, 143, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 0, 0, 1, 239, 0, 0, 15, 255, 255, 255, 80, 0, 47, 32, 0, 95, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 3, 0, 0, 143, 0, 0, 15, 255, 255, 255, 32, 0, 79, 64, 0, 47, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 10, 0, 0, 47, 0, 0, 15, 255, 255, 254, 0, 0, 127, 112, 0, 14, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 32, 0, 10, 0, 0, 15, 255, 255, 251, 0, 0, 159, 144, 0, 11, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 128, 0, 3, 0, 0, 15, 255, 255, 247, 0, 0, 207, 192, 0, 7, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 225, 0, 0, 0, 0, 15, 255, 255, 244, 0, 0, 239, 224, 0, 4, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 247, 0, 0, 0, 0, 15, 255, 255, 241, 0, 0, 34, 32, 0, 1, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 253, 0, 0, 0, 0, 15, 255, 255, 192, 0, 0, 0, 0, 0, 0, 207, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 80, 0, 0, 0, 15, 255, 255, 144, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 255, 192, 0, 0, 0, 15, 255, 255, 96, 0, 0, 0, 0, 0, 0, 111, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 244, 0, 0, 0, 15, 255, 255, 48, 0, 0, 0, 0, 0, 0, 63, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 251, 0, 0, 0, 15, 255, 254, 0, 0, 12, 221, 220, 0, 0, 14, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 48, 0, 0, 15, 255, 251, 0, 0, 31, 255, 255, 16, 0, 11, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 144, 0, 0, 15, 255, 248, 0, 0, 63, 255, 255, 48, 0, 8, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 241, 0, 0, 15, 255, 245, 0, 0, 95, 255, 255, 80, 0, 5, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 0, 0, 15, 255, 255, 248, 0, 0, 15, 255, 242, 0, 0, 143, 255, 255, 128, 0, 2, 255, 255, 255, 8, 136, 136, 114},
+    {255, 255, 255, 0, 0, 8, 255, 255, 255, 0, 0, 15, 255, 240, 0, 0, 0, 0, 1, 90, 255, 255, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 0, 0, 1, 255, 255, 255, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 61, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 0, 159, 255, 255, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 1, 223, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 0, 63, 255, 255, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 0, 63, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 11, 255, 255, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 0, 10, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 4, 255, 255, 0, 0, 15, 255, 240, 0, 0, 255, 255, 251, 16, 0, 5, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 0, 0, 207, 255, 0, 0, 15, 255, 240, 0, 0, 255, 255, 255, 176, 0, 1, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 0, 0, 95, 255, 0, 0, 15, 255, 240, 0, 0, 255, 255, 255, 240, 0, 0, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 0, 0, 13, 255, 0, 0, 15, 255, 240, 0, 0, 255, 255, 255, 224, 0, 0, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 0, 0, 7, 255, 0, 0, 15, 255, 240, 0, 0, 255, 255, 255, 96, 0, 3, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 0, 0, 1, 239, 0, 0, 15, 255, 240, 0, 0, 136, 136, 115, 0, 0, 7, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 3, 0, 0, 143, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 0, 14, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 10, 0, 0, 47, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 32, 0, 10, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 7, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 128, 0, 3, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 225, 0, 0, 0, 0, 15, 255, 240, 0, 0, 136, 128, 0, 0, 143, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 247, 0, 0, 0, 0, 15, 255, 240, 0, 0, 255, 244, 0, 0, 63, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 253, 0, 0, 0, 0, 15, 255, 240, 0, 0, 255, 249, 0, 0, 13, 255, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 80, 0, 0, 0, 15, 255, 240, 0, 0, 255, 254, 0, 0, 8, 255, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 255, 192, 0, 0, 0, 15, 255, 240, 0, 0, 255, 255, 64, 0, 3, 255, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 244, 0, 0, 0, 15, 255, 240, 0, 0, 255, 255, 144, 0, 0, 223, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 251, 0, 0, 0, 15, 255, 240, 0, 0, 255, 255, 224, 0, 0, 143, 255, 255, 255, 15, 248, 0, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 48, 0, 0, 15, 255, 240, 0, 0, 255, 255, 244, 0, 0, 63, 255, 255, 255, 15, 251, 136, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 144, 0, 0, 15, 255, 240, 0, 0, 255, 255, 248, 0, 0, 13, 255, 255, 255, 15, 255, 255, 255},
+    {255, 255, 255, 0, 0, 15, 255, 255, 241, 0, 0, 15, 255, 240, 0, 0, 255, 255, 253, 0, 0, 8, 255, 255, 255, 15, 255, 255, 253},
+    {255, 255, 255, 0, 0, 15, 255, 255, 248, 0, 0, 15, 255, 240, 0, 0, 255, 255, 255, 64, 0, 3, 255, 255, 255, 8, 136, 136, 114},
+};
+static const u8 kProFsCanisters58x50[6][50] = {
+    {0, 1, 1, 2, 3, 4, 5, 6, 6, 6, 6, 6, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 6, 6, 6, 6, 6, 6, 5, 4, 3, 2},
+    {0, 1, 1, 2, 3, 4, 5, 6, 6, 6, 6, 6, 6, 7, 34, 35, 36, 37, 38, 39, 40, 41, 42, 42, 43, 44, 45, 45, 46, 47, 48, 42, 49, 50, 39, 51, 52, 53, 54, 55, 6, 6, 6, 6, 6, 6, 5, 4, 3, 2},
+    {0, 1, 1, 2, 3, 4, 5, 6, 6, 6, 6, 6, 6, 7, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 6, 6, 6, 6, 6, 6, 5, 4, 3, 2},
+    {0, 1, 1, 2, 3, 4, 5, 6, 6, 6, 6, 6, 6, 7, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 94, 95, 96, 91, 90, 97, 98, 87, 86, 99, 100, 101, 102, 6, 6, 6, 6, 6, 6, 5, 4, 3, 2},
+    {0, 1, 1, 2, 3, 4, 5, 6, 6, 6, 6, 6, 6, 7, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 6, 6, 6, 6, 6, 6, 5, 4, 3, 2},
+    {0, 1, 1, 2, 3, 4, 5, 6, 6, 6, 6, 6, 6, 7, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 6, 6, 6, 6, 6, 6, 5, 4, 3, 2},
+};
+
+
+/* Subject detection: human, animal, bird, vehicle and auto (0xFF000CEF..0xFF000CF3).
+ * Drawn by tools/gen_artwork.py, 42x28, 4-bit coverage. */
+#define PRO_ICON_SUBJ_SPR_W    42u
+#define PRO_ICON_SUBJ_SPR_H    28u
+#define PRO_ICON_SUBJ_SPR_STR  21u
+static const u8 kSubjIconsTight_rows[103][21] = {
+    {2, 191, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 255, 255, 251, 32},
+    {46, 255, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 255, 255, 255, 226},
+    {191, 255, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 255, 255, 255, 251},
+    {255, 243, 0, 0, 0, 0, 0, 0, 0, 4, 119, 64, 0, 0, 0, 0, 0, 0, 0, 63, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 1, 191, 255, 251, 16, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 12, 255, 255, 255, 192, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 111, 255, 255, 255, 246, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 191, 255, 255, 255, 251, 0, 0, 0, 0, 0, 0, 15, 255},
+    {0, 0, 0, 0, 0, 0, 0, 0, 191, 255, 255, 255, 251, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 111, 255, 255, 255, 246, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 12, 255, 255, 255, 192, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 1, 191, 255, 251, 16, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 119, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 4, 120, 136, 135, 64, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 6, 239, 255, 255, 255, 254, 96, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 1, 191, 255, 255, 255, 255, 255, 251, 16, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 11, 255, 255, 255, 255, 255, 255, 255, 176, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 111, 255, 255, 255, 255, 255, 255, 255, 246, 0, 0, 0, 0, 0, 0},
+    {255, 240, 0, 0, 0, 0, 239, 255, 255, 255, 255, 255, 255, 255, 254, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 4, 255, 255, 255, 255, 255, 255, 255, 255, 255, 64, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 7, 255, 255, 255, 255, 255, 255, 255, 255, 255, 112, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 15, 255},
+    {255, 243, 0, 0, 0, 8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 63, 255},
+    {255, 243, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 63, 255},
+    {255, 240, 0, 0, 0, 0, 139, 32, 0, 0, 0, 0, 0, 2, 184, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 159, 228, 0, 0, 0, 0, 0, 94, 249, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 159, 255, 128, 0, 0, 0, 8, 255, 249, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 175, 255, 252, 70, 136, 100, 207, 255, 250, 0, 0, 0, 0, 15, 255},
+    {0, 0, 0, 0, 0, 0, 191, 255, 255, 255, 255, 255, 255, 255, 251, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 207, 255, 255, 255, 255, 255, 255, 255, 252, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 223, 255, 255, 255, 255, 255, 255, 255, 253, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 223, 255, 218, 255, 255, 255, 173, 255, 253, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 239, 255, 32, 143, 255, 248, 2, 255, 254, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 255, 254, 0, 95, 255, 245, 0, 239, 255, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 255, 255, 32, 143, 255, 248, 2, 255, 255, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 239, 255, 218, 255, 255, 255, 173, 255, 254, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 95, 255, 255, 251, 0, 191, 255, 255, 245, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 12, 255, 255, 255, 153, 255, 255, 255, 192, 0, 0, 0, 0, 0, 0},
+    {255, 240, 0, 0, 0, 0, 2, 239, 255, 255, 255, 255, 255, 254, 32, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 44, 255, 255, 255, 255, 255, 194, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 125, 255, 255, 255, 215, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 0, 54, 136, 99, 0, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 243, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 63, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 170, 96, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 1, 207, 255, 252, 16, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 10, 255, 255, 223, 160, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 79, 255, 245, 13, 253, 112, 0, 0, 0, 15, 255},
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 21, 239, 255, 248, 95, 255, 254, 113, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 8, 255, 255, 255, 255, 255, 255, 234, 80, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 1, 191, 255, 255, 255, 255, 255, 197, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 9, 255, 255, 255, 210, 191, 255, 96, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 95, 255, 255, 255, 65, 239, 255, 32, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 3, 239, 255, 255, 249, 8, 255, 255, 64, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 30, 254, 185, 116, 32, 31, 255, 255, 64, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 1, 207, 226, 2, 52, 104, 191, 255, 255, 16, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 10, 255, 237, 255, 255, 255, 255, 255, 249, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 255, 255, 255, 177, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 5, 255, 255, 255, 255, 255, 255, 255, 248, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 62, 255, 255, 255, 255, 200, 252, 139, 240, 0, 0, 0, 0, 0, 0, 0, 0},
+    {255, 240, 0, 0, 191, 255, 255, 252, 114, 0, 248, 8, 240, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 27, 255, 199, 32, 0, 0, 248, 8, 240, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 82, 0, 0, 8, 136, 251, 139, 248, 136, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 15, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 15, 255},
+    {255, 243, 0, 0, 0, 0, 0, 0, 8, 136, 136, 136, 136, 136, 0, 0, 0, 0, 0, 63, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 24, 136, 136, 136, 136, 129, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 251, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 1, 239, 152, 141, 249, 136, 239, 96, 0, 0, 0, 0, 0, 15, 255},
+    {0, 0, 0, 0, 0, 0, 8, 253, 0, 11, 244, 0, 79, 243, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 30, 245, 0, 11, 244, 0, 8, 252, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 143, 192, 0, 11, 244, 0, 0, 207, 128, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 1, 239, 184, 136, 141, 249, 136, 136, 175, 244, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 8, 239, 255, 255, 255, 255, 255, 255, 255, 255, 255, 180, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 143, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 0},
+    {0, 0, 0, 0, 239, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 0, 0, 0, 0},
+    {0, 0, 0, 0, 255, 255, 249, 85, 159, 255, 255, 255, 252, 100, 108, 255, 251, 0, 0, 0, 0},
+    {0, 0, 0, 0, 255, 254, 50, 119, 35, 239, 255, 255, 128, 88, 80, 143, 255, 0, 0, 0, 0},
+    {0, 0, 0, 0, 255, 245, 62, 255, 227, 95, 255, 252, 10, 255, 250, 12, 255, 0, 0, 0, 0},
+    {0, 0, 0, 0, 255, 224, 207, 255, 252, 14, 255, 246, 95, 255, 255, 86, 255, 0, 0, 0, 0},
+    {0, 0, 0, 0, 143, 192, 255, 255, 255, 12, 255, 244, 143, 255, 255, 132, 248, 0, 0, 0, 0},
+    {255, 240, 0, 0, 0, 0, 207, 255, 252, 0, 0, 0, 95, 255, 255, 80, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 62, 255, 227, 0, 0, 0, 10, 255, 250, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 2, 119, 32, 0, 0, 0, 0, 88, 80, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 159, 255, 144, 0, 0, 0, 0, 144, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 0, 223, 255, 208, 0, 0, 0, 2, 242, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 0, 2, 255, 255, 242, 0, 0, 0, 7, 247, 0, 0, 0, 0, 15, 255},
+    {0, 0, 0, 0, 0, 0, 6, 255, 255, 246, 0, 0, 0, 27, 251, 16, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 9, 255, 255, 249, 0, 2, 123, 255, 255, 251, 114, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 13, 255, 159, 253, 0, 2, 123, 255, 255, 251, 114, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 47, 255, 63, 255, 32, 0, 0, 27, 251, 16, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 111, 254, 14, 255, 96, 0, 0, 7, 247, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 159, 251, 11, 255, 144, 0, 0, 2, 242, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 223, 248, 8, 255, 208, 0, 0, 0, 144, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 2, 255, 244, 4, 255, 242, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 6, 255, 253, 221, 255, 246, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 9, 255, 255, 255, 255, 249, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 13, 255, 255, 255, 255, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 47, 255, 201, 153, 207, 255, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {255, 240, 0, 0, 0, 111, 255, 64, 0, 79, 255, 96, 0, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 159, 255, 16, 0, 31, 255, 144, 0, 0, 0, 0, 0, 0, 0, 15, 255},
+    {255, 240, 0, 0, 0, 223, 253, 0, 0, 13, 255, 208, 0, 0, 0, 0, 0, 0, 0, 15, 255},
+};
+static const u8 kSubjIconsTight[5][28] = {
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 2, 1, 0},
+    {0, 1, 2, 24, 25, 26, 27, 28, 29, 29, 30, 31, 32, 33, 34, 35, 36, 29, 37, 38, 39, 40, 41, 42, 43, 2, 1, 0},
+    {0, 1, 2, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 2, 1, 0},
+    {0, 1, 2, 43, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 65, 43, 2, 1, 0},
+    {0, 1, 2, 43, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 65, 43, 2, 1, 0},
+};
+
+
+/* Movie sizes 4K 4:3, 2.9K 4:3 and 4K CROP, drawn by tools/gen_artwork.py, 130x44. */
+static const u8 kMovPixIcons130x44_rows[93][65] = {
+    {0, 0, 43, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 251, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 2, 239, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 226, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 11, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 251, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 255, 255, 144, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 140, 255, 255, 200, 32, 0, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 254, 0, 0, 12, 255, 255, 255, 255, 0, 0, 15, 255, 255, 176, 0, 0, 79, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 31, 255, 255, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 248, 0, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 248, 0, 0, 63, 255, 255, 255, 255, 0, 0, 15, 255, 255, 80, 0, 0, 207, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 111, 255, 252, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 255, 255, 255, 255, 176, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 242, 0, 0, 159, 255, 255, 255, 255, 0, 0, 15, 255, 252, 0, 0, 5, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 207, 255, 246, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 255, 255, 248, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 176, 0, 1, 239, 255, 255, 255, 255, 0, 0, 15, 255, 246, 0, 0, 13, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 3, 255, 255, 241, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 255, 255, 255, 255, 255, 255, 255, 255, 32, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 255, 80, 0, 6, 255, 255, 255, 255, 255, 0, 0, 15, 255, 224, 0, 0, 111, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 0, 9, 255, 255, 160, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 255, 255, 247, 16, 1, 127, 255, 255, 128, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 254, 0, 0, 12, 255, 255, 255, 255, 255, 0, 0, 15, 255, 112, 0, 0, 239, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 0, 30, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 255, 255, 112, 0, 0, 7, 255, 255, 192, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 248, 0, 0, 63, 255, 255, 255, 255, 255, 0, 0, 15, 254, 16, 0, 8, 255, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 0, 111, 255, 253, 0, 0, 0, 0, 0, 0, 11, 187, 187, 0, 0, 7, 136, 136, 16, 0, 0, 1, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 242, 0, 0, 159, 255, 255, 255, 255, 255, 0, 0, 15, 248, 0, 0, 30, 255, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 0, 207, 255, 247, 0, 0, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 176, 0, 1, 239, 255, 255, 255, 255, 255, 0, 0, 15, 241, 0, 0, 143, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 3, 255, 255, 241, 0, 0, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 80, 0, 6, 255, 255, 255, 255, 255, 255, 0, 0, 15, 144, 0, 2, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 9, 255, 255, 160, 3, 68, 68, 16, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 3, 255, 255, 224, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 254, 0, 0, 12, 245, 34, 34, 207, 255, 255, 0, 0, 15, 32, 0, 3, 79, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 14, 255, 255, 64, 11, 255, 255, 64, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 28, 255, 255, 176, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 248, 0, 0, 63, 244, 0, 0, 191, 255, 255, 0, 0, 10, 0, 0, 0, 13, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 95, 255, 253, 0, 11, 255, 255, 64, 0, 0, 4, 68, 68, 0, 0, 0, 0, 0, 88, 136, 136, 239, 255, 255, 80, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 242, 0, 0, 159, 244, 0, 0, 191, 255, 255, 0, 0, 3, 0, 0, 0, 9, 255, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 191, 255, 248, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 255, 253, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 176, 0, 1, 239, 244, 0, 0, 191, 255, 255, 0, 0, 0, 0, 0, 0, 6, 255, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 2, 255, 255, 242, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 255, 227, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 80, 0, 6, 255, 244, 0, 0, 191, 255, 255, 0, 0, 0, 0, 0, 0, 2, 255, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 8, 255, 255, 176, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 255, 227, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 254, 0, 0, 12, 255, 244, 0, 0, 191, 255, 255, 0, 0, 0, 0, 0, 0, 0, 239, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 14, 255, 255, 80, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 255, 253, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 249, 0, 0, 63, 255, 244, 0, 0, 191, 255, 255, 0, 0, 0, 0, 16, 0, 0, 175, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 95, 255, 254, 0, 0, 11, 255, 255, 64, 0, 0, 4, 68, 68, 0, 0, 0, 0, 0, 88, 136, 136, 239, 255, 255, 80, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 243, 0, 0, 125, 221, 211, 0, 0, 173, 255, 255, 0, 0, 9, 155, 64, 0, 0, 127, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 191, 255, 248, 0, 0, 11, 255, 255, 64, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 28, 255, 255, 176, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 15, 255, 128, 0, 0, 63, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 252, 187, 187, 190, 255, 255, 203, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 3, 255, 255, 224, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 15, 255, 192, 0, 0, 15, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 15, 255, 241, 0, 0, 11, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 15, 255, 245, 0, 0, 8, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 11, 187, 187, 0, 0, 7, 136, 136, 16, 0, 0, 1, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 242, 34, 34, 34, 34, 32, 0, 0, 18, 255, 255, 0, 0, 15, 255, 249, 0, 0, 4, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 12, 255, 255, 112, 0, 0, 7, 255, 255, 192, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 255, 255, 255, 244, 0, 0, 191, 255, 255, 0, 0, 15, 255, 253, 0, 0, 1, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 68, 68, 68, 68, 68, 76, 255, 255, 116, 0, 0, 0, 0, 0, 0, 0, 8, 255, 255, 247, 16, 1, 127, 255, 255, 128, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 0, 0, 191, 255, 255, 0, 0, 15, 255, 255, 16, 0, 0, 207, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 2, 255, 255, 255, 255, 255, 255, 255, 255, 32, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 0, 0, 191, 255, 255, 0, 0, 15, 255, 255, 80, 0, 0, 159, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 255, 255, 248, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 0, 0, 191, 255, 255, 0, 0, 15, 255, 255, 144, 0, 0, 95, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 255, 255, 255, 255, 176, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 0, 0, 191, 255, 255, 0, 0, 15, 255, 255, 208, 0, 0, 47, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 248, 0, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 140, 255, 255, 200, 32, 0, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 254, 130, 0, 40, 239, 255, 255, 255, 255, 251, 64, 0, 75, 255, 248, 0, 15, 243, 0, 9, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 31, 255, 255, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 248, 0, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 228, 0, 0, 0, 78, 255, 255, 255, 255, 160, 0, 0, 0, 175, 248, 0, 15, 240, 0, 14, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 111, 255, 252, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 255, 255, 255, 255, 176, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 128, 0, 0, 0, 8, 255, 255, 255, 254, 16, 0, 0, 0, 30, 248, 0, 15, 192, 0, 47, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 207, 255, 246, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 255, 255, 248, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 32, 1, 119, 16, 2, 255, 255, 255, 249, 0, 5, 133, 0, 9, 248, 0, 15, 160, 0, 127, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 3, 255, 255, 241, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 255, 255, 255, 255, 255, 255, 255, 255, 32, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 0, 7, 255, 112, 0, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 15, 112, 0, 175, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 0, 9, 255, 255, 160, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 255, 255, 247, 16, 1, 127, 255, 255, 128, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 0, 8, 255, 128, 0, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 15, 64, 0, 239, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 0, 30, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 255, 255, 112, 0, 0, 7, 255, 255, 192, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 0, 8, 255, 128, 0, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 15, 16, 3, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 0, 111, 255, 253, 0, 0, 0, 0, 0, 0, 11, 187, 187, 0, 0, 7, 136, 136, 16, 0, 0, 1, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 0, 8, 255, 128, 0, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 13, 0, 8, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 0, 207, 255, 247, 0, 0, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 153, 156, 255, 128, 0, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 10, 0, 11, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 3, 255, 255, 241, 0, 0, 0, 0, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 128, 0, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 8, 0, 31, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 9, 255, 255, 160, 3, 68, 68, 16, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 3, 255, 255, 224, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 128, 0, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 5, 0, 22, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 14, 255, 255, 64, 11, 255, 255, 64, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 28, 255, 255, 176, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 112, 0, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 2, 0, 2, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 95, 255, 253, 0, 11, 255, 255, 64, 0, 0, 4, 68, 68, 0, 0, 0, 0, 0, 88, 136, 136, 239, 255, 255, 80, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 255, 32, 5, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 0, 0, 1, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 0, 191, 255, 248, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 255, 253, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 249, 0, 11, 255, 255, 255, 248, 0, 10, 218, 0, 8, 248, 0, 0, 0, 0, 255, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 2, 255, 255, 242, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 255, 227, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 242, 0, 63, 255, 255, 255, 252, 0, 0, 0, 0, 8, 248, 0, 0, 0, 0, 223, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 8, 255, 255, 176, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 255, 227, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 144, 0, 175, 255, 255, 255, 255, 96, 0, 0, 0, 8, 248, 0, 0, 0, 0, 191, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 14, 255, 255, 80, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 159, 255, 255, 255, 255, 253, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 16, 2, 255, 255, 255, 255, 255, 246, 0, 0, 0, 8, 248, 0, 0, 0, 0, 175, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 95, 255, 254, 0, 0, 11, 255, 255, 64, 0, 0, 4, 68, 68, 0, 0, 0, 0, 0, 88, 136, 136, 239, 255, 255, 80, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 248, 0, 8, 255, 255, 255, 255, 255, 255, 218, 154, 0, 8, 248, 0, 9, 16, 0, 143, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 191, 255, 248, 0, 0, 11, 255, 255, 64, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 28, 255, 255, 176, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 241, 0, 14, 255, 255, 255, 255, 255, 255, 255, 255, 0, 8, 248, 0, 15, 64, 0, 127, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 252, 187, 187, 190, 255, 255, 203, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 3, 255, 255, 224, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 128, 0, 111, 255, 255, 255, 255, 252, 153, 159, 255, 0, 8, 248, 0, 15, 80, 0, 95, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 16, 0, 223, 255, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 15, 112, 0, 79, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 248, 0, 5, 255, 255, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 15, 144, 0, 47, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 11, 187, 187, 0, 0, 7, 136, 136, 16, 0, 0, 1, 255, 255, 240, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 225, 0, 11, 255, 255, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 15, 160, 0, 31, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 12, 255, 255, 112, 0, 0, 7, 255, 255, 192, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 128, 0, 63, 255, 255, 255, 255, 255, 248, 0, 15, 255, 0, 8, 248, 0, 15, 192, 0, 14, 255, 0, 15, 255, 0, 0, 0, 0, 0, 0, 68, 68, 68, 68, 68, 76, 255, 255, 116, 0, 0, 0, 0, 0, 0, 0, 8, 255, 255, 247, 16, 1, 127, 255, 255, 128, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 16, 0, 72, 136, 136, 255, 136, 139, 249, 0, 5, 133, 0, 9, 248, 0, 15, 224, 0, 13, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 2, 255, 255, 255, 255, 255, 255, 255, 255, 32, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 8, 254, 16, 0, 0, 0, 30, 248, 0, 15, 240, 0, 11, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 255, 255, 248, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 8, 255, 160, 0, 0, 0, 175, 248, 0, 15, 242, 0, 10, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 255, 255, 255, 255, 176, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 8, 255, 251, 64, 0, 75, 255, 248, 0, 15, 244, 0, 8, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 143, 255, 255, 255, 255, 248, 0, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 15, 255, 0, 0, 0, 0, 1, 124, 255, 252, 113, 0, 0, 15, 255, 255, 255, 252, 113, 0, 0, 0, 1, 124, 255, 252, 113, 0, 0, 15, 255, 255, 255, 252, 113, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 254, 0, 0, 12, 255, 255, 255, 255, 0, 0, 15, 255, 255, 176, 0, 0, 79, 255, 255, 255, 255, 0, 0, 0, 0, 45, 255, 255, 255, 253, 32, 0, 15, 255, 255, 255, 255, 253, 32, 0, 0, 45, 255, 255, 255, 253, 32, 0, 15, 255, 255, 255, 255, 253, 32, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 248, 0, 0, 63, 255, 255, 255, 255, 0, 0, 15, 255, 255, 80, 0, 0, 207, 255, 255, 255, 255, 0, 0, 0, 1, 223, 255, 255, 255, 255, 209, 0, 15, 255, 255, 255, 255, 255, 209, 0, 1, 223, 255, 255, 255, 255, 209, 0, 15, 255, 255, 255, 255, 255, 209, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 242, 0, 0, 159, 255, 255, 255, 255, 0, 0, 15, 255, 252, 0, 0, 5, 255, 255, 255, 255, 255, 0, 0, 0, 7, 255, 255, 255, 255, 255, 247, 0, 15, 255, 255, 255, 255, 255, 247, 0, 7, 255, 255, 255, 255, 255, 247, 0, 15, 255, 255, 255, 255, 255, 247, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 176, 0, 1, 239, 255, 255, 255, 255, 0, 0, 15, 255, 246, 0, 0, 13, 255, 255, 255, 255, 255, 0, 0, 0, 12, 255, 249, 16, 25, 255, 252, 0, 15, 255, 240, 0, 25, 255, 252, 0, 12, 255, 249, 16, 25, 255, 252, 0, 15, 255, 240, 0, 25, 255, 252, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 255, 80, 0, 6, 255, 255, 255, 255, 255, 0, 0, 15, 255, 224, 0, 0, 111, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 241, 0, 1, 255, 255, 0, 15, 255, 240, 0, 1, 255, 255, 0, 15, 255, 241, 0, 1, 255, 255, 0, 15, 255, 240, 0, 1, 255, 255, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 254, 0, 0, 12, 255, 255, 255, 255, 255, 0, 0, 15, 255, 112, 0, 0, 239, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 248, 0, 0, 63, 255, 255, 255, 255, 255, 0, 0, 15, 254, 16, 0, 8, 255, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 242, 0, 0, 159, 255, 255, 255, 255, 255, 0, 0, 15, 248, 0, 0, 30, 255, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 176, 0, 1, 239, 255, 255, 255, 255, 255, 0, 0, 15, 241, 0, 0, 143, 255, 255, 255, 255, 255, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 80, 0, 6, 255, 255, 255, 255, 255, 255, 0, 0, 15, 144, 0, 2, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0},
+    {0, 15, 255, 255, 255, 255, 255, 254, 0, 0, 12, 245, 34, 34, 207, 255, 255, 0, 0, 15, 32, 0, 3, 79, 255, 255, 255, 255, 255, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 240, 0, 1, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0},
+    {0, 15, 255, 255, 255, 255, 255, 248, 0, 0, 63, 244, 0, 0, 191, 255, 255, 0, 0, 10, 0, 0, 0, 13, 255, 255, 255, 255, 255, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 240, 0, 25, 255, 252, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 255, 255, 0},
+    {0, 15, 255, 0, 15, 255, 255, 242, 0, 0, 159, 244, 0, 0, 191, 255, 255, 0, 0, 3, 0, 0, 0, 9, 255, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 255, 255, 255, 255, 247, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 2, 255, 255, 0},
+    {0, 15, 255, 0, 15, 255, 255, 176, 0, 1, 239, 244, 0, 0, 191, 255, 255, 0, 0, 0, 0, 0, 0, 6, 255, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 255, 255, 255, 255, 209, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 244, 68, 76, 255, 252, 0},
+    {0, 15, 255, 0, 15, 255, 255, 80, 0, 6, 255, 244, 0, 0, 191, 255, 255, 0, 0, 0, 0, 0, 0, 2, 255, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 255, 255, 255, 253, 32, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 255, 255, 255, 255, 246, 0},
+    {0, 15, 255, 0, 15, 255, 254, 0, 0, 12, 255, 244, 0, 0, 191, 255, 255, 0, 0, 0, 0, 0, 0, 0, 239, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 255, 255, 255, 243, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 255, 255, 255, 255, 176, 0},
+    {0, 15, 255, 255, 255, 255, 249, 0, 0, 63, 255, 244, 0, 0, 191, 255, 255, 0, 0, 0, 0, 16, 0, 0, 175, 255, 255, 255, 255, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 240, 31, 255, 246, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 255, 255, 255, 251, 16, 0},
+    {0, 15, 255, 255, 255, 255, 243, 0, 0, 125, 221, 211, 0, 0, 173, 255, 255, 0, 0, 9, 155, 64, 0, 0, 127, 255, 255, 255, 255, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 240, 12, 255, 249, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 251, 187, 185, 64, 0, 0},
+    {0, 15, 255, 255, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 15, 255, 128, 0, 0, 63, 255, 255, 255, 255, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 240, 9, 255, 252, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 15, 255, 192, 0, 0, 15, 255, 255, 255, 255, 255, 0, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0, 15, 255, 240, 6, 255, 255, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 15, 255, 241, 0, 0, 11, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 3, 255, 255, 48, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 240, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 15, 255, 245, 0, 0, 8, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 255, 255, 112, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 242, 34, 34, 34, 34, 32, 0, 0, 18, 255, 255, 0, 0, 15, 255, 249, 0, 0, 4, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 207, 255, 160, 0, 15, 255, 240, 0, 0, 255, 255, 0, 15, 255, 240, 0, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 255, 255, 255, 244, 0, 0, 191, 255, 255, 0, 0, 15, 255, 253, 0, 0, 1, 255, 255, 0, 15, 255, 0, 0, 0, 15, 255, 241, 0, 1, 255, 255, 0, 15, 255, 240, 0, 159, 255, 208, 0, 15, 255, 241, 0, 1, 255, 255, 0, 15, 255, 240, 0, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 0, 0, 191, 255, 255, 0, 0, 15, 255, 255, 16, 0, 0, 207, 255, 255, 255, 255, 0, 0, 0, 12, 255, 249, 16, 25, 255, 252, 0, 15, 255, 240, 0, 111, 255, 241, 0, 12, 255, 249, 16, 25, 255, 252, 0, 15, 255, 240, 0, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 0, 0, 191, 255, 255, 0, 0, 15, 255, 255, 80, 0, 0, 159, 255, 255, 255, 255, 0, 0, 0, 7, 255, 255, 255, 255, 255, 247, 0, 15, 255, 240, 0, 63, 255, 244, 0, 7, 255, 255, 255, 255, 255, 247, 0, 15, 255, 240, 0, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 0, 0, 191, 255, 255, 0, 0, 15, 255, 255, 144, 0, 0, 95, 255, 255, 255, 255, 0, 0, 0, 1, 223, 255, 255, 255, 255, 209, 0, 15, 255, 240, 0, 15, 255, 247, 0, 1, 223, 255, 255, 255, 255, 209, 0, 15, 255, 240, 0, 0, 0, 0, 0},
+    {0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 0, 0, 191, 255, 255, 0, 0, 15, 255, 255, 208, 0, 0, 47, 255, 255, 255, 255, 0, 0, 0, 0, 45, 255, 255, 255, 253, 32, 0, 15, 255, 240, 0, 12, 255, 250, 0, 0, 45, 255, 255, 255, 253, 32, 0, 15, 255, 240, 0, 0, 0, 0, 0},
+    {0, 15, 255, 0, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 15, 255, 0, 0, 0, 0, 1, 124, 255, 252, 113, 0, 0, 15, 255, 240, 0, 9, 255, 253, 0, 0, 1, 124, 255, 252, 113, 0, 0, 15, 255, 240, 0, 0, 0, 0, 0},
+};
+static const u8 kMovPixIcons130x44[3][44] = {
+    {0, 1, 2, 3, 4, 4, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 4, 4, 4, 3, 2, 1, 0},
+    {0, 1, 2, 3, 4, 4, 4, 5, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 34, 4, 4, 4, 3, 2, 1, 0},
+    {0, 1, 2, 3, 4, 4, 4, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 4, 4, 4, 3, 2, 1, 0},
+};
+
+/* Center a 5x7 line inside a bounded rectangle. Keep the vertical stems
+ * on whole scanlines and integrate horizontal coverage in sixteenths of a
+ * pixel, so a long rail name fits without changing its cap height. */
+static void badge_line(u32 *dst, u32 stride, u32 width, u32 height,
+                       const char *text, u32 scale, const u32 lut[16]) {
+    u32 len = 0;
+    while (text[len]) ++len;
+    if (!len || !width || height < 7u) return;
+    if (7u * scale > height) scale = height / 7u;
+    u32 cells = len * 6u - 1u;
+    u32 pitch = width * 16u / cells;
+    if (pitch > 16u * scale) pitch = 16u * scale;
+    u32 origin = (width * 16u - pitch * cells) / 2u;
+    u32 top = (height - 7u * scale) / 2u;
+    for (u32 i = 0; i < len; ++i) {
+        const u8 *glyph = badge_glyph(text[i]);
+        for (u32 r = 0; r < 7; ++r) {
+            u32 c = 0;
+            while (c < 5u) {
+                if (!(glyph[r] & (1u << c))) { ++c; continue; }
+                u32 left = origin + (6u * i + c) * pitch;
+                do { ++c; } while (c < 5u && (glyph[r] & (1u << c)));
+                u32 right = origin + (6u * i + c) * pitch;
+                for (u32 x = left / 16u; x * 16u < right; ++x) {
+                    u32 lo = left > x * 16u ? left : x * 16u;
+                    u32 hi = right < (x + 1u) * 16u ? right : (x + 1u) * 16u;
+                    u32 ink = lut[((hi - lo) * 15u + 8u) / 16u];
+                    for (u32 y = 0; y < scale; ++y)
+                        dst[(top + r * scale + y) * stride + x] = ink;
+                }
+            }
+        }
+    }
+}
+
+static void movie_badge(u32 id, u32 *dst, u32 w, u32 h, const u32 lut[16]) {
+    static const char *const rates[] = { UI_BR_500, UI_BR_600, UI_BR_720, UI_BR_50 "*", UI_BR_75 };
+    const char *top, *bottom = 0;
+#if defined(PRO_GATE_ROWS) || defined(PRO_RATE_75P)
+    /* On MOVIE SETTING stock lays the pictures of size and rate, both 150 wide, on top of each other. Its size stays in
+     * the left 55 and its rate starts at 58, so ours do too. */
+    if (id >= PRO_RAIL_FPS && id < PRO_FPS_SMALL) {
+        badge_line(dst + w * 58u / 150u, w, w * 88u / 150u, h, id == PRO_RAIL_FPS ? UI_RATE_75 : UI_RATE_120, 4u, lut);
+        return;
+    }
+    if (id >= PRO_RAIL_PIXEL && id < PRO_RAIL_FPS) {
+        u32 upper = h * 3u / 5u;
+        badge_line(dst, w, w * 55u / 150u, upper, id == PRO_RAIL_PIXEL ? "4K" : "2.9K", 3u, lut);
+        badge_line(dst + upper * w, w, w * 55u / 150u, h - upper, "4:3", 2u, lut);
+        return;
+    }
+#endif
+    if (id >= PRO_FPS_SMALL) {
+        top = id == PRO_FPS_SMALL ? UI_RATE_75 : UI_RATE_120;
+    } else if (id >= PRO_RAIL_FPS) {
+        top = id == PRO_RAIL_FPS ? "FHD " UI_RATE_75 : "720P " UI_RATE_120;
+    } else if (id >= PRO_RAIL_PIXEL) {
+        top = id == PRO_RAIL_PIXEL ? "4K 4:3" : "2.9K 4:3";
+    } else if (id >= PRO_Q_BR) {
+        top = rates[id - PRO_Q_BR];
+        bottom = "Mbps";
+    } else if (id >= PRO_Q_FPS) {
+        top = id == PRO_Q_FPS ? UI_RATE_75 : UI_RATE_120;
+        bottom = id == PRO_Q_FPS ? "FHD" : "720P";
+    } else {
+        top = id == PRO_Q_PIXEL ? "4K" : "2.9K";
+        bottom = "4:3";
+    }
+    u32 split = bottom ? h * 3u / 5u : h;
+    badge_line(dst, w, w, split, top, 3u, lut);
+    if (bottom) badge_line(dst + split * w, w, w, h - split, bottom, 2u, lut);
+}
+
+static void render_badge_icon_abgr(u32 icon_id, u32 *dst, u32 w, u32 h, const u32 lut16[16]) {
+    /* Clear canvas */
+    u32 total = w * h;
+    for (u32 i = 0u; i < total; i++) { dst[i] = 0u; }
+
+    u32 film_tile = is_extended_icon(icon_id);
+    if (film_tile) {
+        if (icon_id < PRO_Q_PIXEL) {
+            icon_id = PRO_ICON_FS_REALA + (icon_id - PRO_Q_FILM);
+        } else if (icon_id >= PRO_FS_SMALL && icon_id < PRO_RAIL_PIXEL) {
+            icon_id = PRO_ICON_FS_REALA + (icon_id - PRO_FS_SMALL);
+        } else if (icon_id >= PRO_FILM_RAIL) {
+            film_tile = icon_id >= PRO_FILM_SMALL;
+            icon_id = PRO_FILM_RAIL + ((icon_id - PRO_FILM_RAIL) & 1u);
+        } else {
+            movie_badge(icon_id, dst, w, h, lut16);
+            return;
+        }
+    }
+
+    /* Movie Pixel combined 130x44 physical icons ([4K] 4:3, [2.9K] 4:3, [4K] CROP) */
+    if (is_movpix_icon_id(icon_id)) {
+        const u8 *spr = kMovPixIcons130x44[icon_id - PRO_ICON_MOVPIX_4K_43];
+        if (w >= PRO_ICON_MOVPIX_W && h >= PRO_ICON_MOVPIX_H) {
+            u32 ox = (w - PRO_ICON_MOVPIX_W) / 2u;
+            u32 oy = (h - PRO_ICON_MOVPIX_H) / 2u;
+            for (u32 y = 0u; y < PRO_ICON_MOVPIX_H; y++) {
+                const u8 *srow = kMovPixIcons130x44_rows[spr[y]];
+                u32 *drow = dst + (oy + y) * w + ox;
+                for (u32 xb = 0u; xb < 65u; xb++) {
+                    u8 b = srow[xb];
+                    drow[xb * 2u]      = lut16[(b >> 4) & 0xFu];
+                    drow[xb * 2u + 1u] = lut16[b & 0xFu];
+                }
+            }
+        } else {
+            for (u32 y = 0u; y < h; y++) {
+                u32 sy = (h > 1u) ? ((y * (PRO_ICON_MOVPIX_H - 1u)) / (h - 1u)) : 0u;
+                const u8 *srow = kMovPixIcons130x44_rows[spr[sy]];
+                u32 *drow = dst + y * w;
+                for (u32 x = 0u; x < w; x++) {
+                    u32 sx = (w > 1u) ? ((x * (PRO_ICON_MOVPIX_W - 1u)) / (w - 1u)) : 0u;
+                    u8 b = srow[sx >> 1];
+                    u32 nib = (sx & 1u) ? (b & 0xFu) : ((b >> 4) & 0xFu);
+                    drow[x] = lut16[nib];
+                }
+            }
+        }
+        return;
+    }
+
+    /* Subject detection icons, 42x28, left-aligned at (1,3) in the 150x42 slot. */
+    if (icon_id >= PRO_ICON_SUBJ_HUMAN && icon_id <= PRO_ICON_SUBJ_AUTO) {
+        const u8 *spr = kSubjIconsTight[icon_id - PRO_ICON_SUBJ_HUMAN];
+        if (w >= (PRO_ICON_SUBJ_SPR_W + 1u) && h >= (PRO_ICON_SUBJ_SPR_H + 3u)) {
+            u32 ox = 1u;
+            u32 oy = 3u;
+            for (u32 y = 0u; y < PRO_ICON_SUBJ_SPR_H; y++) {
+                const u8 *srow = kSubjIconsTight_rows[spr[y]];
+                u32 *drow = dst + (oy + y) * w + ox;
+                for (u32 xb = 0u; xb < PRO_ICON_SUBJ_SPR_STR; xb++) {
+                    u8 b = srow[xb];
+                    drow[xb * 2u]      = lut16[(b >> 4) & 0xFu];
+                    drow[xb * 2u + 1u] = lut16[b & 0xFu];
+                }
+            }
+        } else {
+            for (u32 y = 0u; y < h; y++) {
+                u32 sy = (h > 1u) ? ((y * (PRO_ICON_SUBJ_SPR_H - 1u)) / (h - 1u)) : 0u;
+                const u8 *srow = kSubjIconsTight_rows[spr[sy]];
+                u32 *drow = dst + y * w;
+                for (u32 x = 0u; x < w; x++) {
+                    u32 sx = (w > 1u) ? ((x * (PRO_ICON_SUBJ_SPR_W - 1u)) / (w - 1u)) : 0u;
+                    u8 b = srow[sx >> 1];
+                    u32 nib = (sx & 1u) ? (b & 0xFu) : ((b >> 4) & 0xFu);
+                    drow[x] = lut16[nib];
+                }
+            }
+        }
+        return;
+    }
+
+    /* Native badge layout for 150x42 (scales cleanly if drawn smaller/larger via nearest mapping) */
+    const char *tag = "RA";
+    const char *txt = UI_REALA;
+    if (icon_id == PRO_ICON_FS_FORTE)      { tag = "FC"; txt = UI_FORTE; }
+    else if (icon_id == PRO_ICON_FS_NOSTP) { tag = "W+"; txt = UI_WARM; }
+    else if (icon_id == PRO_ICON_FS_CUBE)  { tag = "3D"; txt = UI_CUBE; }
+    else if (icon_id == PRO_ICON_DR800)    { tag = "DR"; txt = "800"; }
+    else if (icon_id == PRO_FILM_RAIL)     { tag = "NA"; txt = UI_NATURAL; }
+    else if (icon_id == PRO_FILM_RAIL + 1u) { tag = "NR"; txt = UI_REPRO; }
+
+    /* Preserve the canister aspect ratio at both Q and small badge sizes. */
+    u32 look = icon_id >= PRO_FILM_RAIL ? 4u + (icon_id - PRO_FILM_RAIL) : icon_id - PRO_ICON_FS_REALA;
+    if ((film_tile || w <= 80u) && look < 6u) {
+        const u8 *spr = kProFsCanisters58x50[look];
+        if (w >= 58u && h >= 50u) {
+            u32 ox = (w - 58u) / 2u;
+            u32 oy = (h - 50u) / 2u;
+            for (u32 y = 0u; y < 50u; y++) {
+                const u8 *srow = kProFsCanisters58x50_rows[spr[y]];
+                u32 *drow = dst + (oy + y) * w + ox;
+                for (u32 xb = 0u; xb < 29u; xb++) {
+                    u8 b = srow[xb];
+                    drow[xb * 2u]      = lut16[(b >> 4) & 0xFu];
+                    drow[xb * 2u + 1u] = lut16[b & 0xFu];
+                }
+            }
+        } else {
+            u32 stride = w;
+            if (w * 50u > h * 58u) {
+                u32 fit = (h * 58u + 25u) / 50u;
+                dst += (w - fit) / 2u;
+                w = fit;
+            } else {
+                u32 fit = (w * 50u + 29u) / 58u;
+                dst += ((h - fit) / 2u) * stride;
+                h = fit;
+            }
+            for (u32 y = 0u; y < h; y++) {
+                u32 sy_fp = (h > 1u) ? ((y * 49u * 256u) / (h - 1u)) : 0u;
+                u32 sy0 = sy_fp >> 8;
+                u32 fy  = sy_fp & 0xFFu;
+                u32 sy1 = (sy0 < 49u) ? (sy0 + 1u) : 49u;
+                const u8 *r0 = kProFsCanisters58x50_rows[spr[sy0]];
+                const u8 *r1 = kProFsCanisters58x50_rows[spr[sy1]];
+                u32 *drow = dst + y * stride;
+                for (u32 x = 0u; x < w; x++) {
+                    u32 sx_fp = (w > 1u) ? ((x * 57u * 256u) / (w - 1u)) : 0u;
+                    u32 sx0 = sx_fp >> 8;
+                    u32 fx  = sx_fp & 0xFFu;
+                    u32 sx1 = (sx0 < 57u) ? (sx0 + 1u) : 57u;
+                    u8 b00 = r0[sx0 >> 1], b01 = r0[sx1 >> 1];
+                    u8 b10 = r1[sx0 >> 1], b11 = r1[sx1 >> 1];
+                    u32 p00 = (sx0 & 1u) ? (b00 & 0xFu) : ((b00 >> 4) & 0xFu);
+                    u32 p01 = (sx1 & 1u) ? (b01 & 0xFu) : ((b01 >> 4) & 0xFu);
+                    u32 p10 = (sx0 & 1u) ? (b10 & 0xFu) : ((b10 >> 4) & 0xFu);
+                    u32 p11 = (sx1 & 1u) ? (b11 & 0xFu) : ((b11 >> 4) & 0xFu);
+                    u32 top = p00 * (256u - fx) + p01 * fx;
+                    u32 bot = p10 * (256u - fx) + p11 * fx;
+                    u32 acc = top * (256u - fy) + bot * fy;
+                    u32 nib = (acc + 32768u) >> 16;
+                    if (nib > 15u) nib = 15u;
+                    drow[x] = lut16[nib];
+                }
+            }
+        }
+        return;
+    }
+
+    /* Compact square badge (DR800 @ 36x36) */
+    if (w < 80u) {
+        u32 bx0 = (w >= 24u) ? 2u : 0u;
+        u32 by0 = (h >= 24u) ? 2u : 0u;
+        u32 bx1 = (w > bx0 + 2u) ? (w - 1u - bx0) : (w - 1u);
+        u32 by1 = (h > by0 + 2u) ? (h - 1u - by0) : (h - 1u);
+        for (u32 y = by0; y <= by1; y++) {
+            for (u32 x = bx0; x <= bx1; x++) {
+                u32 is_c = ((x == bx0 || x == bx1) && (y == by0 || y == by1));
+                if (is_c) { dst[y * w + x] = lut16[6u]; continue; }
+                u32 edge = (x == bx0 || x == bx1 || y == by0 || y == by1);
+                dst[y * w + x] = edge ? lut16[15u] : lut16[14u];
+            }
+        }
+        u32 sc = (w >= 32u && h >= 24u) ? 2u : 1u;
+        u32 tag_w = 2u * (6u * sc) - sc;
+        u32 tx = (w > tag_w) ? ((w - tag_w) / 2u) : 0u;
+        u32 gy = (h > 7u * sc) ? ((h - 7u * sc) / 2u) : 0u;
+        for (u32 ci = 0u; ci < 2u; ci++) {
+            const u8 *g = badge_glyph(tag[ci]);
+            for (u32 r = 0u; r < 7u; r++) {
+                for (u32 c = 0u; c < 5u; c++) {
+                    if ((g[r] & (u8)(1u << c)) == 0u) continue;
+                    for (u32 sy = 0u; sy < sc; sy++) {
+                        for (u32 sx = 0u; sx < sc; sx++) {
+                            u32 px = tx + ci * (6u * sc) + c * sc + sx;
+                            u32 py = gy + r * sc + sy;
+                            if (px < w && py < h) dst[py * w + px] = lut16[0u];
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    /* Outer rounded-ish rail frame (x: 4..w-5, y: 4..h-5) */
+    u32 bx0 = (w >= 40u) ? 4u : 0u;
+    u32 by0 = (h >= 16u) ? 4u : 0u;
+    u32 bx1 = (w > bx0 + 4u) ? (w - 1u - bx0) : (w - 1u);
+    u32 by1 = (h > by0 + 4u) ? (h - 1u - by0) : (h - 1u);
+    u32 t   = (h >= 32u) ? 2u : 1u;
+    u32 sep = bx0 + ((bx1 - bx0) * 28u) / 100u; /* left emblem pill */
+
+    for (u32 y = by0; y <= by1; y++) {
+        for (u32 x = bx0; x <= bx1; x++) {
+            u32 is_corner = ((x == bx0 || x == bx1) && (y == by0 || y == by1));
+            if (is_corner) { dst[y * w + x] = lut16[6u]; continue; }
+            u32 on_border = (x < bx0 + t || x + t > bx1 + 1u || y < by0 + t || y + t > by1 + 1u);
+            if (on_border) {
+                dst[y * w + x] = lut16[15u];
+            } else if (x < sep) {
+                /* Filled left emblem box (inverted badge style) */
+                dst[y * w + x] = lut16[14u];
+            } else if (x == sep) {
+                dst[y * w + x] = lut16[10u];
+            }
+        }
+    }
+
+    /* Draw left emblem tag (transparent cutout on filled pill) & right text (solid FG) */
+    u32 sc = (h >= 36u && w >= 120u) ? 2u : 1u;
+    u32 gh = 7u * sc;
+    u32 gy = (h > gh) ? ((h - gh) / 2u) : 0u;
+
+    /* Tag centered inside [bx0..sep) */
+    u32 tag_len = 2u;
+    u32 tag_w = tag_len * (5u * sc + sc) - sc;
+    u32 tx = bx0 + (((sep > bx0 + tag_w) ? (sep - bx0 - tag_w) : 0u) / 2u);
+    for (u32 ci = 0u; ci < tag_len; ci++) {
+        const u8 *g = badge_glyph(tag[ci]);
+        for (u32 r = 0u; r < 7u; r++) {
+            for (u32 c = 0u; c < 5u; c++) {
+                if ((g[r] & (u8)(1u << c)) == 0u) continue;
+                for (u32 sy = 0u; sy < sc; sy++) {
+                    for (u32 sx = 0u; sx < sc; sx++) {
+                        u32 px = tx + ci * (6u * sc) + c * sc + sx;
+                        u32 py = gy + r * sc + sy;
+                        if (px < w && py < h) dst[py * w + px] = lut16[0u];
+                    }
+                }
+            }
+        }
+    }
+
+    if (bx1 > sep + 4u)
+        badge_line(dst + sep + 3u, w, bx1 - sep - 4u, h, txt, sc, lut16);
+}
+
+u32 gfx_pro_raster_icon_abgr(u32 icon_id, u32 *dst, u32 w, u32 h,
+                             u8 fg_r, u8 fg_g, u8 fg_b, u8 fg_a) {
+    if (!dst || !is_custom_icon_id(icon_id) || w == 0u || h == 0u) {
+        return 0u;
+    }
+    u32 max_w = is_badge_icon_id(icon_id) ? PRO_ICON_MAX_W : PRO_ICON_MAX_DIM;
+    if (w > max_w) { w = max_w; }
+    if (h > PRO_ICON_MAX_DIM) { h = PRO_ICON_MAX_DIM; }
+
+    u32 total_px = w * h;
+    if (fg_a == 0u) {
+        for (u32 i = 0u; i < total_px; i++) { dst[i] = 0u; }
+        return 1u;
+    }
+
+    /* Precompute 16-entry Gray16 -> XP4 ABGR8888 LUT once (0 per-pixel divides!) */
+    u32 lut16[16];
+    u32 rgb_hi = ((u32)fg_r << 24) | ((u32)fg_g << 16) | ((u32)fg_b << 8);
+    lut16[0] = 0u;
+    for (u32 k = 1u; k < 16u; k++) {
+        u32 out_a = ((k * 17u) * (u32)fg_a + 127u) / 255u;
+        lut16[k] = (out_a == 0u) ? 0u : (rgb_hi | out_a);
+    }
+
+    if (is_badge_icon_id(icon_id)) {
+        render_badge_icon_abgr(icon_id, dst, w, h, lut16);
+        return 1u;
+    }
+
+    u32 idx = icon_id >= PRO_ICON_TRAILS_2 ? icon_id - PRO_ICON_TRAILS_2 + PRO_ICON_DRIVE_COUNT : icon_id - PRO_ICON_ID_BASE;
+
+    /* Native 36x36 fast path: 100% bit-identical, < 10-25 us (>100x-200x faster)! */
+    if (w == PRO_ICON_DEFAULT_DIM && h == PRO_ICON_DEFAULT_DIM) {
+        if ((u32)kProIconRleMeta[idx].parent >= PRO_ICON_DRAWN_COUNT) {
+            decode_root_to_abgr36(dst, idx, lut16);
+            return 1u;
+        }
+        u8 *cov = (u8 *)dst;
+        decode_icon_36x36(cov, idx);
+        for (u32 i = 1296u; i > 0u; ) {
+            i--;
+            dst[i] = lut16[cov[i]];
+        }
+        return 1u;
+    }
+
+    /* Upscale path (58x58 LCD, 72x72 EVF, 128x128): pack to 648 B in-place + bilinear */
+    if (w >= PRO_ICON_DEFAULT_DIM && h >= PRO_ICON_DEFAULT_DIM) {
+        u8 *cov = (u8 *)dst;
+        decode_icon_36x36(cov, idx);
+        for (u32 i = 0u; i < 648u; i++) {
+            cov[i] = (u8)((cov[i * 2u] & 0x0Fu) | ((cov[i * 2u + 1u] & 0x0Fu) << 4));
+        }
+        scale_packed36_to_abgr(dst, w, h, lut16);
+        return 1u;
+    }
+
+    /* Tiny edge-dim fallback (w < 36 || h < 36, e.g. 1x1): zero .bss streaming */
+    raster_small_streaming(idx, dst, w, h, lut16);
+    return 1u;
+}
+
+static inline u16 rd_u16_le(const u8 *p) {
+    return (u16)((u32)p[0] | ((u32)p[1] << 8));
+}
+
+static inline u32 rd_u32_le(const u8 *p) {
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+#ifndef PRO_UI_HOST_TEST
+static inline void wr_u16_le(u8 *p, u16 v) {
+    p[0] = (u8)(v & 0xFFu);
+    p[1] = (u8)((v >> 8) & 0xFFu);
+}
+#endif
+
+void *gfx_pro_custom_icon_raster(const void *osd_draw_req, void *scratch_abgr_buf) {
+    if (!osd_draw_req) {
+        return (void *)0;
+    }
+    const u8 *req = (const u8 *)osd_draw_req;
+    u32 res_id = rd_u32_le(req + GFX_OSD_REQ_OFF_RES_ID);
+
+    void *data_ptr = (void *)0;
+    {
+        /* Copy native pointer safely without unaligned cast */
+        const u8 *pp = req + GFX_OSD_REQ_OFF_DATA_PTR;
+        __UINTPTR_TYPE__ raw = 0u;
+        for (u32 i = 0u; i < (u32)sizeof(void *); i++) {
+            raw |= ((__UINTPTR_TYPE__)pp[i]) << (i * 8u);
+        }
+        data_ptr = (void *)raw;
+    }
+
+    /* Check res_id first; also accept sentinel ProIconDesc pointer */
+    u32 custom_id = 0u;
+    if (is_custom_icon_id(res_id)) {
+        custom_id = res_id;
+    } else if (data_ptr != (void *)0) {
+        const ProIconDesc *desc = (const ProIconDesc *)data_ptr;
+        __UINTPTR_TYPE__ off = (__UINTPTR_TYPE__)desc - (__UINTPTR_TYPE__)g_pro_icon_descs;
+        if (off < sizeof(g_pro_icon_descs) && off % sizeof(*desc) == 0u) {
+            if (desc->magic == PRO_ICON_DESC_MAGIC && is_custom_icon_id(desc->icon_id)) {
+                custom_id = desc->icon_id;
+            }
+        }
+    }
+
+    if (custom_id == 0u || !scratch_abgr_buf) {
+        return data_ptr;
+    }
+
+    u32 def_w = is_movpix_icon_id(custom_id) ? PRO_ICON_MOVPIX_W : gfx_pro_hook_icon_width(custom_id);
+    u32 def_h = is_movpix_icon_id(custom_id) ? PRO_ICON_MOVPIX_H : gfx_pro_hook_icon_height(custom_id);
+    u32 max_w = is_badge_icon_id(custom_id) ? PRO_ICON_MAX_W   : PRO_ICON_MAX_DIM;
+    u32 src_w = (u32)rd_u16_le(req + 0x20u);
+    u32 src_h = (u32)rd_u16_le(req + 0x22u);
+    u32 dst_w = (u32)rd_u16_le(req + GFX_OSD_REQ_OFF_WIDTH);
+    u32 dst_h = (u32)rd_u16_le(req + GFX_OSD_REQ_OFF_HEIGHT);
+    /*
+     * Stock Film Sim right-rail calls 0x03fd0924 with logical dst_w=40, dst_h=40
+     * (verified MAE=0.00102 on real GFX100S 2.13 silicon!), which 0x03fcb44c scales
+     * 1.60x to physical 64x64 at cell offset (8, 8) on the 1024x768 LCD.
+     * Rasterizing a 64x64 source buffer (with 1:1 native 58x50 canister centered at
+     * (3, 7)) yields a literal 1.0:1.0 physical blit matching stock FFVG EB/AY/BG/SEP
+     * at cell (11..68, 15..64) with ZERO scaling, blur, or height mismatch!
+     * Keep dst_w/dst_h untouched so the UI layout stays identical.
+     */
+    u32 is_fs_rail = (((custom_id >= PRO_ICON_FS_REALA && custom_id <= PRO_ICON_FS_CUBE) ||
+                       custom_id == PRO_FILM_RAIL || custom_id == PRO_FILM_RAIL + 1u) &&
+                      dst_w >= 32u && dst_w <= 80u && dst_h >= 32u && dst_h <= 80u) ? 1u : 0u;
+    u32 is_subj    = is_subj_icon_id(custom_id);
+    u32 is_movpix  = is_movpix_icon_id(custom_id);
+    u32 w = is_subj    ? PRO_ICON_SUBJ_W
+          : is_movpix  ? PRO_ICON_MOVPIX_W
+          : is_fs_rail ? ((dst_w >= 58u && dst_h >= 50u) ? dst_w : 64u)
+                       : ((src_w != 0u) ? src_w : ((dst_w != 0u) ? dst_w : def_w));
+    u32 h = is_subj    ? PRO_ICON_SUBJ_H
+          : is_movpix  ? PRO_ICON_MOVPIX_H
+          : is_fs_rail ? ((dst_w >= 58u && dst_h >= 50u) ? dst_h : 64u)
+                       : ((src_h != 0u) ? src_h : ((dst_h != 0u) ? dst_h : def_h));
+    if (w > max_w) { w = max_w; }
+    if (h > PRO_ICON_MAX_DIM) { h = PRO_ICON_MAX_DIM; }
+
+#ifndef PRO_UI_HOST_TEST
+    /*
+     * Stock 0x03fd09e8..0x03fd0a0c passes req[32/34/36] (src_w, src_h, src_stride)
+     * and req[38/40] (dst_w, dst_h) to 0x01286c8c -> 0x01282fc4. For res_type==2,
+     * callers pass 0x0 when drawing icons, so populate all 5 geometry halfwords
+     * identically to stock text rasterizer 0x03fd05d0..0x03fd05e4!
+     * - Subject Detection (0xFF000CEF..0xFF000CF3): stock 0x01533060 forces a fixed
+     *   150x42 dst rect; stock 0xFF000AEA left-aligns ~66px of ink inside 150x42 with
+     *   transparent right padding — keep src=dst=150x42 (EXACT 1.00x, zero stretch!).
+     * - Movie Pixel (0xFF000CF4..0xFF000CF6): stock 0xFF000B08 GVFF renders at
+     *   logical 81x28 (physical 130x45 @ 1024x768) — force 130x44 -> 81x28!
+     */
+    {
+        u8 *req_rw = (u8 *)(__UINTPTR_TYPE__)osd_draw_req;
+        wr_u16_le(req_rw + 0x20u, (u16)w);
+        wr_u16_le(req_rw + 0x22u, (u16)h);
+        wr_u16_le(req_rw + 0x24u, (u16)w);
+        if (is_subj) {
+            wr_u16_le(req_rw + GFX_OSD_REQ_OFF_WIDTH,  (u16)PRO_ICON_SUBJ_LOG_W);
+        } else if (is_movpix && (dst_w == 0u || dst_w == 66u)) {
+            wr_u16_le(req_rw + GFX_OSD_REQ_OFF_WIDTH,  (u16)PRO_ICON_MOVPIX_LOG_W);
+        } else if (dst_w == 0u) {
+            wr_u16_le(req_rw + GFX_OSD_REQ_OFF_WIDTH,  (u16)w);
+        }
+        if (is_subj) {
+            wr_u16_le(req_rw + GFX_OSD_REQ_OFF_HEIGHT, (u16)PRO_ICON_SUBJ_LOG_H);
+        } else if (is_movpix && (dst_h == 0u || dst_h == 32u)) {
+            wr_u16_le(req_rw + GFX_OSD_REQ_OFF_HEIGHT, (u16)PRO_ICON_MOVPIX_LOG_H);
+        } else if (dst_h == 0u) {
+            wr_u16_le(req_rw + GFX_OSD_REQ_OFF_HEIGHT, (u16)h);
+        }
+    }
+#endif
+
+    /*
+     * Live FG color: stock icon widgets (0x03bf30c0..0x03bf3128) set col2 (0x4e..0x51)
+     * or col1 (0x4a..0x4d) rather than col0 (0x46..0x49). Prefer whichever color slot
+     * has non-zero alpha (col2 -> col1 -> col0 -> white/Starlight fallback).
+     */
+    u8 fg_r, fg_g, fg_b, fg_a;
+    if (req[0x51u] != 0u) {
+        fg_r = req[0x4Eu]; fg_g = req[0x4Fu]; fg_b = req[0x50u]; fg_a = req[0x51u];
+    } else if (req[0x4Du] != 0u) {
+        fg_r = req[0x4Au]; fg_g = req[0x4Bu]; fg_b = req[0x4Cu]; fg_a = req[0x4Du];
+    } else if (req[GFX_OSD_REQ_OFF_FG_A] != 0u) {
+        fg_r = req[GFX_OSD_REQ_OFF_FG_R];
+        fg_g = req[GFX_OSD_REQ_OFF_FG_G];
+        fg_b = req[GFX_OSD_REQ_OFF_FG_B];
+        fg_a = req[GFX_OSD_REQ_OFF_FG_A];
+    } else {
+        fg_r = 255u;
+        fg_g = g_pro_ui_theme.starlight_enabled ? 48u : 255u;
+        fg_b = g_pro_ui_theme.starlight_enabled ? 32u : 255u;
+        fg_a = 255u;
+    }
+
+    (void)gfx_pro_raster_icon_abgr(custom_id, (u32 *)scratch_abgr_buf, w, h,
+                                   fg_r, fg_g, fg_b, fg_a);
+    return scratch_abgr_buf;
+}
+
+#if !defined(PRO_UI_HOST_TEST) && defined(__arm__)
+/*
+ * Ready-to-patch naked ARM trampoline for `0x03fd0924`:
+ *   Stock 0x03fd0924: ldr r5, [r4, #0xc]; mov r6, #1; -> 0x03fd092c
+ *   Hooked via 2-word `ldr pc, [pc, #-4]; .word gfx_pro_tramp_icon_03fd0924`
+ *   Calls gfx_pro_custom_icon_raster(r4, 0x05608000), sets r5 = retval, r6 = 1,
+ *   and branches cleanly to 0x03fd092c preserving r0-r4, r7-r12, lr.
+ */
+__attribute__((naked)) void gfx_pro_tramp_icon_03fd0924(void) {
+    __asm__ volatile(
+        "push {r0-r3, r12, lr}\n\t"
+        "mov  r0, r4\n\t"
+        "movw r1, #0x8000\n\t"
+        "movt r1, #0x0560\n\t"
+        "bl   gfx_pro_custom_icon_raster\n\t"
+        "mov  r5, r0\n\t"
+        "mov  r6, #1\n\t"
+        "pop  {r0-r3, r12, lr}\n\t"
+        "ldr  pc, [pc, #-4]\n\t"
+        ".word 0x03FD092C\n\t"
+    );
+}
+#endif
+
+/* ============================================================================
+ * 3. Orthogonal Native Theme Hooks: GLASS EFFECT & STARLIGHT MODE
+ * ============================================================================ */
+
+void gfx_pro_ui_theme_init(void) {
+    g_pro_ui_theme.glass_enabled     = 0u;
+    g_pro_ui_theme.starlight_enabled = 0u;
+    g_pro_ui_theme.glass_panel_alpha = 164u;
+    g_pro_ui_theme.glass_edge_alpha  = 194u;
+}
+
+void gfx_pro_ui_set_glass(u8 enabled) {
+    pro_ui_ensure_theme_defaults();
+    g_pro_ui_theme.glass_enabled = enabled ? 1u : 0u;
+}
+
+void gfx_pro_ui_set_starlight(u8 enabled) {
+    pro_ui_ensure_theme_defaults();
+    g_pro_ui_theme.starlight_enabled = enabled ? 1u : 0u;
+}
+
+u8 gfx_pro_ui_get_glass(void) {
+    return g_pro_ui_theme.glass_enabled;
+}
+
+u8 gfx_pro_ui_get_starlight(void) {
+    return g_pro_ui_theme.starlight_enabled;
+}
+
+static inline u32 is_silver_highlight(u32 px) {
+    u32 a = px & 0xFFu;
+    u32 b = (px >> 8) & 0xFFu;
+    u32 g = (px >> 16) & 0xFFu;
+    u32 r = (px >> 24) & 0xFFu;
+    if (a < 200u || r < 130u || g < 130u || b < 130u) {
+        return 0u;
+    }
+    u32 mx = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
+    u32 mn = (r < g) ? ((r < b) ? r : b) : ((g < b) ? g : b);
+    return ((mx - mn) <= 30u) ? 1u : 0u;
+}
+
+static inline u32 is_crimson_highlight(u32 px) {
+    u32 a = px & 0xFFu;
+    u32 b = (px >> 8) & 0xFFu;
+    u32 g = (px >> 16) & 0xFFu;
+    u32 r = (px >> 24) & 0xFFu;
+    if (a < 200u) {
+        return 0u;
+    }
+    /* Starlight Red Night active highlight bar (bright crimson/red over dark bg) */
+    return (r >= 115u && g <= 90u && b <= 75u && (r - g) >= 45u) ? 1u : 0u;
+}
+
+__attribute__((noinline))
+static u32 is_protected_highlight(u32 px, u32 starlight_enabled) {
+    if (is_silver_highlight(px)) {
+        return 1u;
+    }
+    if (starlight_enabled && is_crimson_highlight(px)) {
+        return 1u;
+    }
+    return 0u;
+}
+
+__attribute__((noinline))
+static u32 eval_glass_px_slow(u32 px, u32 panel_a, u32 edge_a, u32 starlight_enabled) {
+    u32 a = px & 0xFFu;
+    if (a == 0u || (px & 0xC0C0C000u) != 0u) {
+        return px;
+    }
+    u32 b = (px >> 8) & 0xFFu;
+    u32 g = (px >> 16) & 0xFFu;
+    u32 r = (px >> 24) & 0xFFu;
+
+    u32 is_dark = (r <= 42u && g <= 42u && b <= 42u) ? 1u : 0u;
+    if (!is_dark && starlight_enabled) {
+        if (r <= 58u && g <= 26u && b <= 26u) {
+            is_dark = 1u;
+        }
+    }
+    if (!is_dark) {
+        return px;
+    }
+    u32 new_a = (r >= 15u || g >= 15u) ? panel_a : edge_a;
+    return (px & 0xFFFFFF00u) | new_a;
+}
+
+static u32 g_glass_dirty_y0 = 0u;
+static u32 g_glass_dirty_y1 = 0u;
+static u32 g_glass_dirty_valid = 0u;
+
+u32 gfx_pro_lcdc1_glass_last_span(u32 *out_y0, u32 *out_y1) {
+    if (!g_glass_dirty_valid) {
+        return 0u;
+    }
+    if (out_y0) *out_y0 = g_glass_dirty_y0;
+    if (out_y1) *out_y1 = g_glass_dirty_y1;
+    return 1u;
+}
+
+u32 gfx_pro_lcdc1_glass_apply(u32 *fb, u32 w, u32 h, u32 stride_px,
+                              u32 menu_open, u32 glass_enabled, u32 starlight_enabled) {
+    g_glass_dirty_valid = 0u;
+    if (!glass_enabled || !menu_open || !fb) {
+        return 0u;
+    }
+    if (w < 64u || h < 64u || w > 1280u || h > 960u) {
+        return 0u;
+    }
+    if (stride_px < w || stride_px > 2048u) {
+        return 0u;
+    }
+
+    u32 panel_a = g_pro_ui_theme.glass_panel_alpha ? (u32)g_pro_ui_theme.glass_panel_alpha : 164u;
+    u32 edge_a  = g_pro_ui_theme.glass_edge_alpha  ? (u32)g_pro_ui_theme.glass_edge_alpha  : 194u;
+
+    /* Left tab rail boundary (~11% width, clamped to safe indices) */
+    u32 tab_x = (w * 11u) / 100u;
+    if (tab_x < 32u) { tab_x = 32u; }
+    if (tab_x + 48u >= w) { tab_x = w / 4u; }
+
+    u32 left_probe_r  = (tab_x > 24u) ? (tab_x - 24u) : (tab_x - 1u);
+    u32 right_probe_l = (tab_x + 36u < w) ? (tab_x + 36u) : tab_x;
+    u32 right_probe_m = (w / 2u + 80u < w) ? (w / 2u + 80u) : (w / 2u);
+    u32 right_probe_r = (w > 48u) ? (w - 48u) : (w - 1u);
+
+    u32 modified = 0u;
+    u32 min_y = h;
+    u32 max_y = 0u;
+    u32 prev_in = 0u;
+    u32 prev_out = 0u;
+
+    for (u32 y = 0u; y < h; y++) {
+        u32 row_mod = 0u;
+        u32 *row = fb + y * stride_px;
+
+        /* Full-span highlight bar detection -> clamp active [x0..x1) ONCE per row */
+        u32 left_hi = is_protected_highlight(row[8u], starlight_enabled) &&
+                      is_protected_highlight(row[left_probe_r], starlight_enabled);
+        u32 right_hi = is_protected_highlight(row[right_probe_l], starlight_enabled) &&
+                       is_protected_highlight(row[right_probe_m], starlight_enabled) &&
+                       is_protected_highlight(row[right_probe_r], starlight_enabled);
+
+        u32 x0 = left_hi ? tab_x : 0u;
+        u32 x1 = right_hi ? tab_x : w;
+        if (x0 >= x1) {
+            continue;
+        }
+
+        u32 x = x0;
+        /* 16-pixel sentinel early-skip + 4-word transparent/flat-panel fast path */
+        while (x + 16u <= x1) {
+            u32 *p = row + x;
+            u32 p0 = p[0];
+            /* Fast 16-px transparent chunk skip (live-view regions) */
+            if (((p0 | p[4] | p[8] | p[12]) & 0xFFu) == 0u) {
+                u32 m0 = p[1] | p[2] | p[3] | p[5];
+                u32 m1 = p[6] | p[7] | p[9] | p[10];
+                u32 m2 = p[11] | p[13] | p[14] | p[15];
+                if (((m0 | m1 | m2) & 0xFFu) == 0u) {
+                    x += 16u;
+                    continue;
+                }
+            }
+            /* Fast 4-word loop: skips 4 transparent words OR fills 4 identical flat panel words! */
+            u32 chunk_end = x + 16u;
+            for (; x < chunk_end; x += 4u) {
+                u32 *q = row + x;
+                u32 w0 = q[0], w1 = q[1], w2 = q[2], w3 = q[3];
+                if (((w0 | w1 | w2 | w3) & 0xFFu) == 0u) {
+                    continue;
+                }
+                if (w0 == w1 && w0 == w2 && w0 == w3) {
+                    if (w0 != prev_in) {
+                        prev_in = w0;
+                        prev_out = eval_glass_px_slow(w0, panel_a, edge_a, starlight_enabled);
+                    }
+                    if (prev_out != w0) {
+                        q[0] = prev_out; q[1] = prev_out; q[2] = prev_out; q[3] = prev_out;
+                        row_mod += 4u;
+                    }
+                    continue;
+                }
+                for (u32 j = 0u; j < 4u; j++) {
+                    u32 px = q[j];
+                    if ((px & 0xFFu) == 0u) { continue; }
+                    if (px != prev_in) {
+                        prev_in = px;
+                        prev_out = eval_glass_px_slow(px, panel_a, edge_a, starlight_enabled);
+                    }
+                    if (prev_out != px) {
+                        q[j] = prev_out;
+                        row_mod++;
+                    }
+                }
+            }
+        }
+        for (; x < x1; x++) {
+            u32 px = row[x];
+            if ((px & 0xFFu) == 0u) { continue; }
+            if (px != prev_in) {
+                prev_in = px;
+                prev_out = eval_glass_px_slow(px, panel_a, edge_a, starlight_enabled);
+            }
+            if (prev_out != px) {
+                row[x] = prev_out;
+                row_mod++;
+            }
+        }
+        if (row_mod != 0u) {
+            modified += row_mod;
+            if (y < min_y) min_y = y;
+            max_y = y;
+        }
+    }
+    if (modified != 0u) {
+        g_glass_dirty_y0 = min_y;
+        g_glass_dirty_y1 = max_y;
+        g_glass_dirty_valid = 1u;
+    }
+    return modified;
+}
+
+/* Smoked Slate dark theme (0% CPU palette swap, ZERO alpha hacks, ZERO white flash,
+ * ZERO green bars, bright silver-ice highlight bars so dark text stays razor-sharp on
+ * popups including KEYSTONE GUIDE 0x01550590). */
+static u32 smoked_slate_palette_byte(u32 color_idx, u32 chan_idx, u32 stock_val) {
+    if (chan_idx >= 3u) {
+        return stock_val; /* NEVER alter alpha channel (zero flash / zero compositor bugs!) */
+    }
+    u32 rgb = 0u;
+    switch (color_idx) {
+        /* Backgrounds: rich deep smoked slate instead of flat pitch black */
+        case 38u: rgb = 0x12161Eu; break; /* (18, 22, 30) main bg */
+        case 31u: rgb = 0x1C222Eu; break; /* (28, 34, 46) panel */
+        case 32u: rgb = 0x202734u; break; /* (32, 39, 52) list bg */
+        case 34u: rgb = 0x2C3444u; break; /* (44, 52, 68) elevated panel */
+        /* Borders & dividers */
+        case 30u: rgb = 0x343E50u; break; /* (52, 62, 80) */
+        case 29u: rgb = 0x3A4558u; break; /* (58, 69, 88) */
+        case 28u: rgb = 0x4C5970u; break; /* (76, 89, 112) */
+        case 27u: rgb = 0x58667Eu; break; /* (88, 102, 126) */
+        case 26u: rgb = 0x62728Cu; break; /* (98, 114, 140) */
+        /* Selection / highlight bars (high-luminance cool ice-silver -> dark text pops!) */
+        case 4u:
+        case 10u: rgb = 0xC4D0E2u; break; /* (196, 208, 226) */
+        case 21u:
+        case 66u: rgb = 0xCEDAEBu; break; /* (206, 218, 235) */
+        case 22u: rgb = 0xE0E8F4u; break; /* (224, 232, 244) */
+        case 23u: rgb = 0xB2C0D6u; break; /* (178, 192, 214) */
+        /* Primary crisp cool-white text & glyphs */
+        case 7u:  case 13u: case 15u: case 16u:
+        case 17u: case 18u: case 20u:
+                  rgb = 0xECF2FAu; break; /* (236, 242, 250) */
+        /* Muted slate-blue left rail accents */
+        case 61u: case 62u: rgb = 0x2A3C58u; break;
+        case 63u: case 64u: case 65u: rgb = 0x3C6EA8u; break;
+        default: return stock_val;
+    }
+    return (rgb >> ((2u - chan_idx) * 8u)) & 0xFFu;
+}
+
+u32 gfx_pro_hook_theme_palette(u32 color_idx, u32 chan_idx) {
+    if (color_idx >= GFX_STOCK_THEME_PAL_ENTRIES || chan_idx >= 4u) {
+        return 0u;
+    }
+    u32 off = color_idx * 4u + chan_idx;
+#ifdef PRO_UI_HOST_TEST
+    const u8 *pal = g_pro_ui_theme.starlight_enabled ? g_host_theme3_pal : g_host_theme1_pal;
+    u32 v = pal ? (u32)pal[off] : 0u;
+#else
+    const u8 *pal = g_pro_ui_theme.starlight_enabled
+        ? (const u8 *)(__UINTPTR_TYPE__)GFX_STOCK_THEME3_PAL_ADDR
+        : (const u8 *)(__UINTPTR_TYPE__)GFX_STOCK_THEME1_PAL_ADDR;
+    u32 v = (u32)pal[off];
+#endif
+    if (g_pro_ui_theme.starlight_enabled) {
+        /* Keep Starlight red-night palette intact, except remap residual blue rail accent (61..65) */
+        if (color_idx >= 61u && color_idx <= 65u && chan_idx < 3u) {
+            static const u8 kStarRail[3] = { 110u, 22u, 18u };
+            return (u32)kStarRail[chan_idx];
+        }
+        return v;
+    }
+    if (g_pro_ui_theme.glass_enabled) {
+        return smoked_slate_palette_byte(color_idx, chan_idx, v);
+    }
+    return v;
+}
+
+u32 gfx_pro_hook_theme_menu_allow(void) {
+    if (g_pro_ui_theme.starlight_enabled) {
+        return 1u;
+    }
+    /* Stock behavior when Starlight Mode is OFF: keep normal dark menu styling */
+    return 0u;
+}
+
+#if defined(__arm__) && !defined(PRO_UI_HOST_TEST)
+/* Naked ARMv7 trampolines for 0x03C3199C & 0x03C318C4:
+ * - Starlight Mode ON: routes to gfx_pro_hook_theme_palette (Theme 3).
+ * - Starlight Mode OFF: replays the exact 2 displaced stock prologue words untouched,
+ *   preserving ALL 4 stock color themes with zero overhead! */
+__attribute__((naked)) void gfx_pro_tramp_theme_palette(void) {
+    __asm__ volatile (
+        "ldr   r2, =g_pro_ui_theme\n"
+        "ldrb  r3, [r2, #0]\n"  /* glass_enabled (Smoked Slate) */
+        "ldrb  r12, [r2, #1]\n" /* starlight_enabled (Theme 3) */
+        "orrs  r3, r3, r12\n"
+        "bne   gfx_pro_hook_theme_palette\n"
+        ".word 0xe92d48f0\n"  /* push {r4, r5, r6, r7, r11, lr} */
+        ".word 0xe28db014\n"  /* add  r11, sp, #20 */
+        "ldr   pc, [pc, #-4]\n"
+        ".word 0x03c319a4\n"
+    );
+}
+
+__attribute__((naked)) void gfx_pro_tramp_theme_menu_allow(void) {
+    __asm__ volatile (
+        "ldr   r2, =g_pro_ui_theme\n"
+        "ldrb  r3, [r2, #1]\n"
+        "cmp   r3, #0\n"
+        "movne r0, #1\n"
+        "bxne  lr\n"
+        ".word 0xe52db004\n"  /* str r11, [sp, #-4]! */
+        ".word 0xe28db000\n"  /* add r11, sp, #0 */
+        "ldr   pc, [pc, #-4]\n"
+        ".word 0x03c318cc\n"
+    );
+}
+#endif
