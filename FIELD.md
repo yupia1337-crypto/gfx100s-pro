@@ -10,7 +10,11 @@
 | 0.26.00 | Owner confirmed film scrolling and menu touch. Touch shutter failed. Wallpaper did not survive shutdown. Startup felt slow, with no timing. | 机主确认滚动预览与菜单触控可用。触拍失败，关机壁纸未保留。开机慢，未计时。 |
 | 0.26.01 | All 12 DIRECT presses failed the first check. The owner did not see P7C. | 12 次直拍按下均未通过初筛。机主未见 P7C，缺同时开启角标的证据。 |
 | 0.26.02 | Three presses passed. The guide showed 4K after an OG selection attempt. No native selection or saved clip was established. | 三次按下通过。机主在录像指引尝试选择 OG 后仍见 4K，缺原厂摄像模式选行和文件证据。 |
-| 0.26.03 | Offline build, eleven test stages and local card deployment recorded. Added native movie row requests and wallpaper slots 07–15. Motion assets 08–15 deployed separately. Hardware observations pending. | 本机构建、11 类检查和写卡有记录。新增原厂录像选行记录和 07–15 壁纸，08–15 动效另行写入。机身表现待补。 |
+| 0.26.03 | Offline build, eleven test stages and local card deployment recorded. Added native movie row requests and wallpaper slots 07–15. Motion assets 08–15 deployed separately. Session 621 shows OG row requests 4 and 5. The owner still saw 4K60. The saved stream remains unverified. | 本机构建、11 类检查和写卡有记录。新增原厂录像选行记录和 07–15 壁纸，08–15 动效另行写入。会话 621 有第 4、5 号请求，机主仍见 4K60 标识，成片待确认。 |
+
+The later report of opening the I.Q. guide before switching to MOVIE concerns a separate attempt. The public build uses generated static landscapes and a sample Y25 profile. Its camera results are tracked separately.
+
+机主后来补充的先点 I.Q. 指引、再切 MOVIE 是另一次操作。公开构建使用程序生成的静态山景和示例 Y25，实机结果单独记录。
 
 ## Touch sequence · 触拍顺序
 

@@ -30,8 +30,8 @@ This calls the real [state machine](camera/payload/src/gfxp_touch.h) with synthe
 <a id="scope"></a>
 ## Source scope · 源码范围
 
-- **Camera** · [camera/](camera) is the assembled 0.26.03 application source with selected build helpers. Local changes to Yuting Xu’s base through 2026-12-30 cover native menus, color, recording diagnostics, focus, top LCD, touch and event logs. The [versioned scripts](gfx-pro/field2603) describe the local build and its regression fixtures. They expect a previous 0.26.02 job, official 2.13 input, generated headers, Cinema v14.4.0 modules, R34 AF5 sources, toolchains and local assets. The checkout does not reconstruct the SD image. The older scripts preserve their original paths for review.
-- **机身** · 公开的是 0.26.03 装配后的应用源码和部分构建工具。基于 Yuting Xu 工程的修改截至 2026-12-30，涉及菜单、色彩、录像诊断、对焦、肩屏、触拍及事件记录。版本脚本和原有回归夹具依赖 0.26.02 作业、原厂 2.13 输入、生成头文件、Cinema v14.4.0 模块、R34 AF5 源码、工具链和本地素材。仓库未提供完整制卡环境。
+- **Camera** · [Build on Windows](docs/BUILD.md) with your own 2.13 DAT and [Build.cmd](Build.cmd). Edit [camera/payload/src](camera/payload/src) directly. [build.py](build.py) compiles the current checkout. The image, panel and startup ARM checks use that output. Historical comparison tests reference previous builds and private camera archives.
+- **机身** · 按[中文教程](docs/BUILD.zh-CN.md)放入自己的 2.13 固件并运行 [Build.cmd](Build.cmd)。直接修改 [camera/payload/src](camera/payload/src) 中的代码，构建器编译当前源码。镜像、肩屏和启动 ARM 测试使用新产物，历史对比用例另需旧作业和现场归档。
 - **Desktop** · [Studio](studio) is Windows application source from a separate release series. It uses PySide6, a locally built image library, the [color dependencies](CREDITS.md), and Windows device services. The local card label is replaced with a demo value. The shoulder editor templates omit source pictures and layouts. Treat these files as code for review. The standalone log viewer works without Studio.
 - **电脑端** · Studio 是独立版本的 Windows 应用源码，依赖 PySide6、本地编译的图像库、外部色彩工具与 Windows 设备服务。测试卡卷标已换成示例值。肩屏编辑器模板未附原图和本机布局。离线日志查看器可以独立运行。
 

@@ -4,9 +4,9 @@ from resident import require, VERSION
 # 16 entries (including the terminator) live after the bilingual dictionary.
 # No existing control, FX status pointer or copy/cancel address moves.
 SLOTS = (
-    ('LAIN SKY', '玲音 仰望'), ('LAIN BEAR', '玲音 熊帽'), ('LAIN GAZE', '玲音 凝视'),
-    ('LAST TOUR', '少女终末旅行'), ('SHIMEJI', '蘑菇的拟态日常'), ('RE-L MAYER', '死亡代理人'),
-    ('OSAKA', '春日步'), ('KONATA', '幸运星'), ('SAYA', '沙耶之歌'),
+    ('RIDGE 07', '山景 07'), ('RIDGE 08', '山景 08'), ('RIDGE 09', '山景 09'),
+    ('RIDGE 10', '山景 10'), ('RIDGE 11', '山景 11'), ('RIDGE 12', '山景 12'),
+    ('RIDGE 13', '山景 13'), ('RIDGE 14', '山景 14'), ('RIDGE 15', '山景 15'),
 )
 GALLERY = tuple((f'{n:02}', f'{n:02} {en}', f'{n:02} {zh}') for n,(en,zh) in enumerate(SLOTS,7))
 GUIDE = {'OG 4:3 GUIDE':'OG 4:3 指引', 'INFO':'说明', 'MOVIE > MODE':'录像 > 摄像模式',

@@ -33,10 +33,17 @@ The five arrays in [gfxp_ram_tables.inc](camera/payload/src/gfxp_ram_tables.inc)
 
 [Studio](studio/looks.py) uses **rmanalan’s [sLUTy](https://github.com/rmanalan/sluty)** for color fitting and interpolation and **sohan-shingade’s [FujiLUT](https://github.com/sohan-shingade/fujiLUT)** for tone, saturation and white balance. 电脑端用这两个项目进行色彩拟合、插值和调色，外部依赖源码未打包。
 
+## Windows build · Windows 构建
+
+- [Camera builder](camera/patch.py) adapted from Yuting Xu’s build scripts for the resident application. [Menu tracing](camera/tools/trace_menu_text.py) and loader input checks retain the upstream implementation. 机身编译入口沿用 Yuting Xu 的实现，保留菜单检查和加载资源检查。
+- [Cinema build library](gfx-pro/field25/cinema/src/gfx_sd) from YuYue1208 v14.4.0, [GPL v2](gfx-pro/field25/cinema/LICENSE). See the [FujiMod license](gfx-pro/field25/cinema/FUJIMOD-LICENSE). 首次构建从上游下载配套数据。
+- [AF5 source and embedded parameters](gfx-pro/field25/r34/gfx100s-firmware-main/src/face_detection/af5) and the ELF reader are from xlxsui R34, including the R2 Lite work credited above. [License](gfx-pro/field25/r34/gfx100s-firmware-main/LICENSE). AF5 源码、内嵌参数和 ELF 读取函数保留上游许可。
+- [Public resources](tooling/resources.py) generate new top LCD scenes and a sample Y25 look. [Card tables](resources/looks) are project grades from the 0.12.00–0.23.08 series. 公开版使用本项目生成的山景、Y25 示例及历版调色表。
+
 ## Notices · 许可说明
 
-GFX PRO camera code and its derivatives use [GPL-2.0-only](LICENSE). Keep existing file headers and the [upstream notice](camera/NOTICE.md), including its notes on fonts and model provenance. The upstream notice describes the original project and its own build inputs. Fujifilm firmware, model weights, external modules and gallery images are not bundled. Product and film names belong to their respective owners.
+GFX PRO camera code and its derivatives use [GPL-2.0-only](LICENSE). Keep existing file headers and the [upstream notice](camera/NOTICE.md), including its notes on fonts and model provenance. The upstream notice describes the original project and its own build inputs. Fujifilm firmware, full subject models and private gallery images stay outside the repository. Product and film names belong to their respective owners.
 
-机身代码及其衍生实现沿用 GPL-2.0-only。请保留文件头、上游声明和其中的字形及模型来源说明。上游说明中的构建输入对应原项目。未打包富士固件、模型权重、外部模块或图库图像。产品与胶片名称归各自权利人所有。
+机身代码及其衍生实现沿用 GPL-2.0-only。请保留文件头、上游声明和其中的字形及模型来源说明。上游说明中的构建输入对应原项目。原厂固件、独立主体识别模型和个人图库保留在仓库外。产品与胶片名称归各自权利人所有。
 
 If a credit is missing or inaccurate, please [open an issue](https://github.com/yupia1337-crypto/gfx100s-pro/issues/new) with the source and relevant file. 如有署名遗漏或归属不准确，请附上来源及对应文件。

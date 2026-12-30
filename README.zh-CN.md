@@ -4,10 +4,17 @@
 
 这是为**第一代富士 GFX100S、原厂固件 2.13** 开发的独立项目。机身端把胶片滚动预览、自定义色表、触摸操作、肩屏显示和实验性录像模式放进同一套菜单。电脑端用来对照取景画面、机身事件和实际保存的照片或视频。
 
-**0.26.03 · 实验版源码**  
-本机构建和离线检查通过，已写入测试卡，机身效果待验收。机主在 **0.26.00** 确认胶片滚动预览和菜单触控可用，同版触屏快门、关机后肩屏留图失败。
+## Windows 64 位一键构建 0.26.03
 
-仓库提供可编辑源码和离线测试。原厂固件、启动文件、私人照片、个人预设和部署归档未公开。相机构建还依赖外部模块和历次本机构建目录。新克隆可运行下方离线检查，目前没有可直接装机的发行包。项目与富士官方无隶属关系，适用机型仅限初代 GFX100S。
+**[下载源码 ZIP](https://github.com/yupia1337-crypto/gfx100s-pro/archive/refs/heads/main.zip) · [中文构建教程](docs/BUILD.zh-CN.md) · [English guide](docs/BUILD.md)**
+
+1. 解压源码，从[富士官方页面](https://www.fujifilm-x.com/global/support/download/firmware/cameras/gfx100s/)下载 GFX100S 2.13 固件，将 `GXUP0004.DAT` 放进 `inputs/`。
+2. 双击 **Build.cmd**。首次运行自动准备便携版 Python、ARM 编译器和 Cinema 模块。
+3. 打开窗口最后一行的 **card** 文件夹。每轮构建和回读报告都单独保存在 `output/0.26.03/`。
+
+公开版提供程序生成的肩屏山景和 Y25 示例色表。[开发入门](docs/BUILD.zh-CN.md#第一次改代码从哪里开始)演示如何改一行代码，再在电脑上预览肩屏图。
+
+**机身进展** · 机主在 0.26.00 确认滚动预览和菜单触控可用。0.26.03 的一次日志记录了 OG 选行请求，机主仍看到 4K60 标识。成片和本次公开构建的机身表现待验证。
 
 ## 最需要帮忙的地方
 
@@ -36,7 +43,7 @@ python -B -X utf8 gfx-pro/field18/analysis/analysis_check.py
 ## 源码入口
 
 - [机身应用](camera/payload/src)来自 0.26.03 的装配源码，可从[触拍](camera/payload/src/gfxp_touch.inc)、[色表](camera/payload/src/gfxp_lut.inc)、[光效](camera/payload/src/gfxp_hdf.c)和[肩屏](camera/payload/src/gfxp_panel.h)开始阅读。
-- [整合代码](gfx-pro/field2603)与[基础布局](gfx-pro/field26)说明各功能如何组合。源码树包含部分未启用模块。
+- [整合代码](gfx-pro/field2603)与[基础布局](gfx-pro/field26)说明各功能如何组合。当前构建使用六个 Cinema 模块。
 - [GFX Camera Studio](studio/manager23)、[颜色工具](studio)和[取景分析](gfx-pro/field18/analysis)分别保留了桌面端实现。[源码依赖](CONTRIBUTING.md#scope)
 
 ## 致谢

@@ -1,12 +1,11 @@
 """GFX PRO 0.26.03: one 2.13 RAM image. No writes to removable drives."""
-from resident import (require, BASE, HERE, R34, DAT, VENDOR, WORK, VERSION, new, make, PRO)
+from resident import (require, HERE, R34, DAT, VENDOR, WORK, VERSION, new, make, PRO)
 import layout, focus, pack, json, struct, shutil, sys
 from focus import u32
-sys.path.insert(0,str(VENDOR/'src'))
+sys.path.insert(0,str(PRO/'field25/cinema/src'))
 from gfx_sd.image import FirmwareImage
 from gfx_sd.modules import FeatureModules
-MODULES=('ra','fc','gfx100s-v9-og-dual-engine','gfx100s-v9-flog2c-iq',
-         'gfx100s-v10-highrate-50-60p','gfx100s-v10-af-super-fusion')
+from tooling.environment import MODULES
 ICON=(0x3bf3200,0x3bf504c,0x3bf538c,0x3bf55f4,0x3bf5d54,0x3fccbdc,0x3fccc64,0x3fd1c04,0x3fd1cf4)
 FILM=('fs_settings','fs_mymenu','fs_fn_quick','fs_qmenu','conv_film')
 EXPECTED=({'ui_icon_limit_%x'%a for a in ICON}|
@@ -96,46 +95,23 @@ def resolve(stock,source,job,meta):
     return image,dict(panel=panel,af5=syms,owners=overlap,modules=list(MODULES),registrations=len(words),
                       reserves=RESERVED,version=VERSION,application='single',hardware='PENDING')
 def assemble(job,meta):
+    print('[6/6] Integrating movie, focus and display modules, packing and reading back...')
     stock,source=vendor()
     image,info=resolve(stock,source,job,meta)
     import gallery
     gallery.captions(image)
     card=job/'card'
-    shutil.copytree(BASE/'card',card,ignore=shutil.ignore_patterns('FFBOOT.BIN','FFINIT.BIN'))
-    (card/'GFXBOX').mkdir(exist_ok=True)
-    for name in WALLS: shutil.copyfile(job/'field2603/art'/name,card/name)
+    from tooling.resources import populate
+    populate(card)
     info['packed']=pack.emit(image,card)
-    compare_assets(card)
     write_json(job/'integration.json',info)
     print('PASS packed readback',len(image),'bytes;',len(info['owners']),'film conflicts resolved')
     return image,info
 
-WALLS=tuple(f'GFXW{i:02}.BIN' for i in range(7,16))
-def compare_assets(card):
-    files=lambda folder:{v.relative_to(folder) for v in folder.rglob('*') if v.is_file()}
-    require((card/'GFXBOX').is_dir(),'missing journal directory')
-    assets=files(BASE/'card')
-    require(len(assets)==21 and files(card)==assets|set(map(type(card),WALLS)),'card inventory')
-    for rel in assets-{type(card)('FFBOOT.BIN'),type(card)('FFINIT.BIN')}:
-        require((card/rel).read_bytes()==(BASE/'card'/rel).read_bytes(),str(rel))
-    for name in WALLS:
-        data=(card/name).read_bytes()
-        require(len(data)==8748 and data[:8]==b'GFXWALL1' and data==(HERE/'art'/name).read_bytes(),name)
 
 def main():
     job=new()
     print('JOB',job.name,flush=True)
-    archive=job/'field2603'
-    archive.mkdir()
-    for file in HERE.iterdir():
-        if file.is_file() and file.suffix in {'.py','.c','.ld','.inc','.h'}:shutil.copyfile(file,archive/file.name)
-    (archive/'art').mkdir()
-    for name in WALLS:shutil.copyfile(HERE/'art'/name,archive/'art'/name)
-    meta=make(job,('gallery',))
+    meta=make(job)
     assemble(job,meta)
-    for file in archive.iterdir():
-        if file.is_dir():continue
-        require(file.read_bytes()==(HERE/file.name).read_bytes(),file.name+' changed during build')
-    print('PASS BUILD /',job.name)
     return job
-if __name__=='__main__':main()

@@ -38,3 +38,13 @@ GFXLOG/
 DCIM/
 .DS_Store
 /tests/touch
+/.tools/
+/output/
+/camera/packer/assets/
+*.dat
+*.part
+!/inputs/
+/inputs/*
+!/inputs/README.md
+!/resources/looks/*.CUB
+!/resources/looks/*.cube

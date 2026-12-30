@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 PRO = HERE.parent
 CINEMA = PRO / "field25/cinema"
 VENDOR = CINEMA / "vendor/gfx100s"
-SDK = VENDOR / "src/gfx_sd"
+SDK = CINEMA / "src/gfx_sd"
 DAT = PRO.parent / "inputs/GXUP0004.DAT"
 CONFIG = VENDOR / "configs/gfx100s-2.13.json"
 BOOT, INIT = "FFBOOT.BIN", "FFINIT.BIN"
@@ -37,19 +37,7 @@ def _load(path):
 
 
 def _reader():
-    # The existing reader imports the local 'source' module by its short name.
-    # Never import a different checkout's build.py or call its main routine.
-    previous = sys.modules.get("source")
-    try:
-        sys.modules["source"] = _load(CINEMA / "source.py")
-        reader = _load(CINEMA / "build_local.py")
-    finally:
-        if previous is None:
-            sys.modules.pop("source", None)
-        else:
-            sys.modules["source"] = previous
-    _require(reader.VENDOR == VENDOR and reader.DAT == DAT, "Unexpected Cinema parent")
-    return reader
+    return _load(CINEMA / "readback.py")
 
 
 def _target(path):

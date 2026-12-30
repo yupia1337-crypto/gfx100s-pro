@@ -4,10 +4,17 @@
 
 An independent camera project for the **original GFX100S running Fujifilm firmware 2.13**. It brings film previews, custom color tables, touch controls, top LCD graphics and experimental movie modes into one camera interface. The desktop tools help compare what the camera displayed, what its event log recorded and what it actually saved.
 
-**0.26.03 · Experimental source snapshot**  
-The local build passed offline checks and was copied to a test card. Camera acceptance is still open. The owner confirmed film scrolling and menu touch on **0.26.00**. Touch shutter and wallpaper retention at shutdown failed on that version.
+## Build 0.26.03 on Windows x64
 
-This repository contains editable source and offline tests. It omits Fujifilm firmware, boot files, private photographs, personal presets and deployment archives. The camera build depends on external modules and previous local builds. A fresh checkout supports the offline checks below. There is no installable camera release here. This project is independent of Fujifilm and targets neither the GFX100 nor the GFX100S II.
+**[Download source ZIP](https://github.com/yupia1337-crypto/gfx100s-pro/archive/refs/heads/main.zip) · [Build guide](docs/BUILD.md) · [中文构建教程](docs/BUILD.zh-CN.md)**
+
+1. Extract the ZIP. Download [Fujifilm GFX100S firmware 2.13](https://www.fujifilm-x.com/global/support/download/firmware/cameras/gfx100s/) and put `GXUP0004.DAT` in `inputs/`.
+2. Double-click **Build.cmd**. The first run sets up portable Python, the ARM compiler and Cinema modules.
+3. Open the **card** folder printed at the end. Each build lives under `output/0.26.03/` with its own readback report.
+
+The public build includes generated top LCD artwork and an example Y25 look. The [developer guide](docs/BUILD.md#your-first-edit) walks through changing a wallpaper and previewing it on your PC.
+
+**Camera status** · The owner confirmed film scrolling and menu touch on 0.26.00. In a 0.26.03 session the log captured OG row requests while the display still showed 4K60. The saved clip and the new public build still need camera verification.
 
 ## Where help matters most
 
@@ -36,7 +43,7 @@ Open [黑匣子.html](gfx-pro/blackbox/viewer/黑匣子.html) locally to inspect
 ## Source map
 
 - [Camera application](camera/payload/src) contains the assembled 0.26.03 C sources. Start with [touch](camera/payload/src/gfxp_touch.inc), [color](camera/payload/src/gfxp_lut.inc), [optics](camera/payload/src/gfxp_hdf.c) or [top LCD](camera/payload/src/gfxp_panel.h).
-- [Integration](gfx-pro/field2603) and [base layout](gfx-pro/field26) document how the camera features fit together. Some modules in the source tree are inactive.
+- [Integration](gfx-pro/field2603) and [base layout](gfx-pro/field26) document how the camera features fit together. The active build selects six Cinema modules.
 - [GFX Camera Studio](studio/manager23), [color tools](studio) and [preview analysis](gfx-pro/field18/analysis) are separate desktop components. See [source dependencies](CONTRIBUTING.md#scope).
 
 ## Acknowledgements
