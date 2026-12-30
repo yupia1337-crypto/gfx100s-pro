@@ -1,6 +1,6 @@
 # Field notes · 实测记录
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Contribute / 贡献](CONTRIBUTING.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Contribute / 贡献](CONTRIBUTING.md) · [Read the logs](docs/DEVELOPER.md#logs) · [日志解读](docs/DEVELOPER.zh-CN.md#logs)
 
 **2026-12-30** · First-generation GFX100S · Fujifilm 2.13
 
@@ -11,6 +11,7 @@
 | 0.26.01 | All 12 DIRECT presses failed the first check. The owner did not see P7C. | 12 次直拍按下均未通过初筛。机主未见 P7C，缺同时开启角标的证据。 |
 | 0.26.02 | Three presses passed. The guide showed 4K after an OG selection attempt. No native selection or saved clip was established. | 三次按下通过。机主在录像指引尝试选择 OG 后仍见 4K，缺原厂摄像模式选行和文件证据。 |
 | 0.26.03 | Offline build, eleven test stages and local card deployment recorded. Added native movie row requests and wallpaper slots 07–15. Motion assets 08–15 deployed separately. Session 621 shows OG row requests 4 and 5. The owner still saw 4K60. The saved stream remains unverified. | 本机构建、11 类检查和写卡有记录。新增原厂录像选行记录和 07–15 壁纸，08–15 动效另行写入。会话 621 有第 4、5 号请求，机主仍见 4K60 标识，成片待确认。 |
+| 0.26.03 · BB658–659 | Later logs include first-column requests `0 → 1 → 2 → 3 → 4 → 5 → 0`. A subsequent `17/12/34226` reports ordinary UHD and recording rate code 6. The matching MOV remains open. | 后续日志出现第一列请求 `0 → 1 → 2 → 3 → 4 → 5 → 0`。随后 `17/12/34226` 显示普通 UHD、录制帧率代码 6，待核对同次 MOV。 |
 
 The later report of opening the I.Q. guide before switching to MOVIE concerns a separate attempt. The public build uses generated static landscapes and a sample Y25 profile. Its camera results are tracked separately.
 
@@ -21,7 +22,7 @@ The later report of opening the I.Q. guide before switching to MOVIE concerns a 
 A summary of three sequences from one 0.26.02 session. Times are relative to the recorded DOWN. The records establish order, without a unique contact ID for each pair.  
 下表取自 0.26.02 同次开机。时间相对按下记录计算。日志可确认先后顺序，缺少逐对关联的唯一触点编号。
 
-| Mode / 模式 | DOWN | Rejection / 拒绝 | Elapsed / 间隔 |
+| Mode / 模式 | DOWN | Events / 后续事件 | Elapsed / 间隔 |
 | --- | --- | --- | --- |
 | DIRECT | 19/3/1 | 8/2/8 → 8/3/18 | 310 ms |
 | DIRECT | 19/3/1 | 8/2/8 → 8/3/18 | 390 ms |
@@ -34,7 +35,7 @@ No touch S2 request (9/4/0) appeared in this set. T18 combines multiple checks. 
 
 | Issue | English | 中文 |
 | --- | --- | --- |
-| [#1](https://github.com/yupia1337-crypto/gfx100s-pro/issues/1) | Touch shutter stops at T18 after DOWN passes | 触拍按下通过后仍被 T18 拦截 |
+| [#1](https://github.com/yupia1337-crypto/gfx100s-pro/issues/1) | Touch shutter stops at T18 after DOWN passes | 触拍按下通过后停在 T18 |
 | [#2](https://github.com/yupia1337-crypto/gfx100s-pro/issues/2) | Establish a stock 4K baseline before testing 59.94p | 先确认原厂普通 4K，再查高帧率 |
 | [#3](https://github.com/yupia1337-crypto/gfx100s-pro/issues/3) | Trace Open Gate selection through the saved MOV | 核对 4∶3 选中、起录与成片 |
 | [#4](https://github.com/yupia1337-crypto/gfx100s-pro/issues/4) | Top LCD loses the wallpaper at shutdown | 关机后肩屏壁纸未保留 |

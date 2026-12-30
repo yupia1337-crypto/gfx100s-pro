@@ -1,6 +1,6 @@
 # Build GFX PRO on Windows
 
-[简体中文](BUILD.zh-CN.md) · [Project home](../README.md) · [Contributing](../CONTRIBUTING.md)
+[简体中文](BUILD.zh-CN.md) · [Project home](../README.md) · [Contributing](../CONTRIBUTING.md) · [Illustrated camera guide](USER.md) · [Developer manual](DEVELOPER.md)
 
 **Original Fujifilm GFX100S · Fujifilm 2.13 · GFX PRO 0.26.03**
 
@@ -8,7 +8,7 @@
 
 1. On Windows 10 or 11 x64, [download the source ZIP](https://github.com/yupia1337-crypto/gfx100s-pro/archive/refs/heads/main.zip) and extract it to a local NTFS folder. Allow about 2 GB of free space.
 2. Get **GXUP0004.DAT** from [Fujifilm’s GFX100S firmware page](https://www.fujifilm-x.com/global/support/download/firmware/cameras/gfx100s/). Use version **2.13**. Place the file in the extracted **inputs** folder.
-3. Double-click **Build.cmd**. Leave the window open through the first download and compilation. At **Full image readback passed**, the final line gives the path to your **card** folder.
+3. Double-click **Build.cmd**. Leave the window open through the first download and compilation. At **Full image readback passed**, the **Output** line gives the path to your **card** folder.
 
 ```text
 gfx100s-pro-main/

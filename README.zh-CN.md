@@ -4,15 +4,20 @@
 
 这是为**第一代富士 GFX100S、原厂固件 2.13** 开发的独立项目。机身端把胶片滚动预览、自定义色表、触摸操作、肩屏显示和实验性录像模式放进同一套菜单。电脑端用来对照取景画面、机身事件和实际保存的照片或视频。
 
+| 📷 [普通用户 · 图文使用教程](docs/USER.zh-CN.md) | 🛠 [开发者 · 完整开发手册](docs/DEVELOPER.zh-CN.md) |
+| --- | --- |
+| 从下载、双击制作、复制到 SD 卡，到双键开机、拍第一组照片、换回普通卡。 | 从搭环境和第一次修改，到菜单、色表、触拍、肩屏、录像、日志与测试。 |
+| [中文图文教程](docs/USER.zh-CN.md) · [English camera guide](docs/USER.md) | [中文开发手册](docs/DEVELOPER.zh-CN.md) · [English developer manual](docs/DEVELOPER.md) |
+
 ## Windows 64 位一键构建 0.26.03
 
 **[下载源码 ZIP](https://github.com/yupia1337-crypto/gfx100s-pro/archive/refs/heads/main.zip) · [中文构建教程](docs/BUILD.zh-CN.md) · [English guide](docs/BUILD.md)**
 
 1. 解压源码，从[富士官方页面](https://www.fujifilm-x.com/global/support/download/firmware/cameras/gfx100s/)下载 GFX100S 2.13 固件，将 `GXUP0004.DAT` 放进 `inputs/`。
 2. 双击 **Build.cmd**。首次运行自动准备便携版 Python、ARM 编译器和 Cinema 模块。
-3. 打开窗口最后一行的 **card** 文件夹。每轮构建和回读报告都单独保存在 `output/0.26.03/`。
+3. 打开窗口末尾「构建目录」所指的 **card** 文件夹。每轮构建和回读报告都单独保存在 `output/0.26.03/`。
 
-公开版提供程序生成的肩屏山景和 Y25 示例色表。[开发入门](docs/BUILD.zh-CN.md#第一次改代码从哪里开始)演示如何改一行代码，再在电脑上预览肩屏图。
+公开版提供程序生成的肩屏山景和 Y25 示例色表。[开发入门](docs/DEVELOPER.zh-CN.md#lab)演示如何改一行代码，再在电脑上预览肩屏图。
 
 **机身进展** · 机主在 0.26.00 确认滚动预览和菜单触控可用。0.26.03 的一次日志记录了 OG 选行请求，机主仍看到 4K60 标识。成片和本次公开构建的机身表现待验证。
 
@@ -50,4 +55,4 @@ python -B -X utf8 gfx-pro/field18/analysis/analysis_check.py
 
 感谢 [Yuting Xu](https://github.com/YutingXu/GFX100SFirmwarePatch) · [YuYue1208](https://github.com/YuYue1208/gfx-cinema-firmware) · [xlxsui / liweijin](https://github.com/xlxsui/gfx100s-firmware) · [Jake Teton-Landis & OpenFugaku](https://github.com/openfugaku/openfugaku-tools) 提供的基础工作，也感谢记录真机表现的开发者。[完整作者名单、借鉴范围与数据许可](CREDITS.md) · [GPL-2.0-only](LICENSE)
 
-实验性机身程序存在死机或丢片风险。请保留原始素材备份。如遇黑屏、卡死或异常写卡，请停止复现并保留现场。
+第一次试用请备份照片，准备一张空的备用卡。遇到异常时参阅[排查与换卡步骤](docs/USER.zh-CN.md#help)。

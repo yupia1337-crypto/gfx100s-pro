@@ -1,6 +1,6 @@
 # 在 Windows 上一键构建 GFX PRO
 
-[English](BUILD.md) · [项目首页](../README.zh-CN.md) · [参与开发](../CONTRIBUTING.md)
+[English](BUILD.md) · [项目首页](../README.zh-CN.md) · [参与开发](../CONTRIBUTING.md) · [图文使用教程](USER.zh-CN.md) · [开发手册](DEVELOPER.zh-CN.md)
 
 **富士初代 GFX100S · 原厂固件 2.13 · GFX PRO 0.26.03**
 
@@ -8,7 +8,7 @@
 
 1. 在 Windows 10 或 11 的 64 位电脑上[下载源码 ZIP](https://github.com/yupia1337-crypto/gfx100s-pro/archive/refs/heads/main.zip)，解压到本机 NTFS 磁盘，预留约 2 GB 空间。
 2. 打开[富士 GFX100S 官方固件页](https://www.fujifilm-x.com/global/support/download/firmware/cameras/gfx100s/)，下载 **2.13** 版原厂固件 **GXUP0004.DAT**，放入解压后的 **inputs** 文件夹。
-3. 双击 **Build.cmd**，等待下载和编译完成。看到 **完整回读通过** 后，窗口最后一行就是本次生成的 **card** 目录。
+3. 双击 **Build.cmd**，等待下载和编译完成。看到 **完整回读通过** 后，窗口末尾的「构建目录」指向本次生成的 **card** 目录。
 
 ```text
 gfx100s-pro-main/

@@ -1,6 +1,6 @@
 # Contributing · 参与开发
 
-[Open tasks / 任务列表](FIELD.md) · [Issues](https://github.com/yupia1337-crypto/gfx100s-pro/issues) · [Authors / 署名](CREDITS.md)
+[Developer manual](docs/DEVELOPER.md) · [中文开发手册](docs/DEVELOPER.zh-CN.md) · [Open tasks / 任务列表](FIELD.md) · [Issues](https://github.com/yupia1337-crypto/gfx100s-pro/issues) · [Authors / 署名](CREDITS.md)
 
 Pick one question. Leave a comment with the version, the part you want to investigate and what observation would change your conclusion. PRs, small reproductions, translations and anonymized measurements are welcome in English or Chinese.
 
@@ -23,9 +23,9 @@ clang -std=c11 tests/touch.c -o tests/touch
 ./tests/touch
 ```
 
-This calls the real [state machine](camera/payload/src/gfxp_touch.h) with synthetic samples. It tests rejected taps, repeated contacts, cancellation, a single DIRECT press/release and SHOT focus confirmation. It starts after [tc_guard](camera/payload/src/gfxp_touch.inc) has supplied its decision. A passing run cannot resolve T18 on the camera.
+This calls the real [state machine](camera/payload/src/gfxp_touch.h) with synthetic samples. It tests invalid taps, repeated contacts, cancellation, a single DIRECT press/release and SHOT focus confirmation. Inputs start after [tc_guard](camera/payload/src/gfxp_touch.inc) has supplied its decision. For T18, capture the contact and screen state as well.
 
-测试使用合成输入调用实际状态机，覆盖拒绝、重放、取消、直拍按下与释放，以及合焦确认。测试从收到 tc_guard 的判定开始。排查 T18 还需要区分上游各个拒绝条件。
+测试用合成输入调用实际状态机，覆盖无效触点、重复事件、取消、直拍按下与释放，以及合焦确认。输入从 tc_guard 给出判断后开始。排查 T18 时还需记录触点和界面状态。
 
 <a id="scope"></a>
 ## Source scope · 源码范围
