@@ -9,6 +9,8 @@
 | 从下载、双击制作、复制到 SD 卡，到双键开机、拍第一组照片、换回普通卡。 | 从搭环境和第一次修改，到菜单、色表、触拍、肩屏、录像、日志与测试。 |
 | [中文图文教程](docs/USER.zh-CN.md) · [English camera guide](docs/USER.md) | [中文开发手册](docs/DEVELOPER.zh-CN.md) · [English developer manual](docs/DEVELOPER.md) |
 
+**开发者快速解包**　将原厂 2.13 放入 `inputs/GXUP0004.DAT`，双击 **Unpack.cmd**，打开 `regions.csv` 查看 10 个分区和 `ram.bin` 的对应关系。 [一键解包与文件说明](docs/UNPACK.zh-CN.md)
+
 ## Windows 64 位一键构建 0.26.03
 
 **[下载源码 ZIP](https://github.com/yupia1337-crypto/gfx100s-pro/archive/refs/heads/main.zip) · [中文构建教程](docs/BUILD.zh-CN.md) · [English guide](docs/BUILD.md)**

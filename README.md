@@ -9,6 +9,8 @@ An independent camera project for the **original GFX100S running Fujifilm firmwa
 | Download, double-click, copy to SD, start the camera, compare your first two photos and return to the regular menu. | Set up the tools, make a visible edit, then explore menus, color, touch, the top LCD, movies, logs and tests. |
 | [English camera guide](docs/USER.md) · [中文图文教程](docs/USER.zh-CN.md) | [English developer manual](docs/DEVELOPER.md) · [中文开发手册](docs/DEVELOPER.zh-CN.md) |
 
+**For developers**　Place stock 2.13 at `inputs/GXUP0004.DAT`, double-click **Unpack.cmd** and open `regions.csv` to locate the ten regions in `ram.bin`. [Unpack and explore the files](docs/UNPACK.md)
+
 ## Build 0.26.03 on Windows x64
 
 **[Download source ZIP](https://github.com/yupia1337-crypto/gfx100s-pro/archive/refs/heads/main.zip) · [Build guide](docs/BUILD.md) · [中文构建教程](docs/BUILD.zh-CN.md)**

@@ -1,6 +1,6 @@
 # 在 Windows 上一键构建 GFX PRO
 
-[English](BUILD.md) · [项目首页](../README.zh-CN.md) · [参与开发](../CONTRIBUTING.md) · [图文使用教程](USER.zh-CN.md) · [开发手册](DEVELOPER.zh-CN.md)
+[English](BUILD.md) · [项目首页](../README.zh-CN.md) · [参与开发](../CONTRIBUTING.md) · [图文使用教程](USER.zh-CN.md) · [开发手册](DEVELOPER.zh-CN.md) · [一键解包与文件说明](UNPACK.zh-CN.md)
 
 **富士初代 GFX100S · 原厂固件 2.13 · GFX PRO 0.26.03**
 

@@ -1,6 +1,6 @@
 # GFX100S 2.13 reverse engineering notes and handoff
 
-[简体中文](RESEARCH.zh-CN.md) · [Home](../README.md) · [Developer manual](DEVELOPER.md) · [Field notes](../FIELD.md) · [Credits](../CREDITS.md)
+[简体中文](RESEARCH.zh-CN.md) · [Home](../README.md) · [Developer manual](DEVELOPER.md) · [Field notes](../FIELD.md) · [Credits](../CREDITS.md) · [Unpack and explore the files](UNPACK.md)
 
 This guide covers the original GFX100S, Fujifilm 2.13 and public source 0.26.03. Source findings refer to this checkout. Replay findings come from the PC. Camera observations carry the owner’s build version. The public package uses generated landscapes and a sample Y25, with camera acceptance tracked separately.
 

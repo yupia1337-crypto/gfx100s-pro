@@ -1,6 +1,6 @@
 # GFX100S 2.13 逆向研究与交接记录
 
-[English](RESEARCH.md) · [首页](../README.zh-CN.md) · [开发手册](DEVELOPER.zh-CN.md) · [现场摘要](../FIELD.md) · [作者与来源](../CREDITS.md)
+[English](RESEARCH.md) · [首页](../README.zh-CN.md) · [开发手册](DEVELOPER.zh-CN.md) · [现场摘要](../FIELD.md) · [作者与来源](../CREDITS.md) · [一键解包与文件说明](UNPACK.zh-CN.md)
 
 研究对象为第一代 GFX100S、原厂 2.13、公开源码 0.26.03。表中的“源码”指可在本仓库核对的实现，“模拟”指电脑重放，“实机”注明机主当时使用的版本。公开包使用生成的山景和示例 Y25，实机验收单独记录。
 

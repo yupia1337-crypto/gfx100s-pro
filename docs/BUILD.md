@@ -1,6 +1,6 @@
 # Build GFX PRO on Windows
 
-[简体中文](BUILD.zh-CN.md) · [Project home](../README.md) · [Contributing](../CONTRIBUTING.md) · [Illustrated camera guide](USER.md) · [Developer manual](DEVELOPER.md)
+[简体中文](BUILD.zh-CN.md) · [Project home](../README.md) · [Contributing](../CONTRIBUTING.md) · [Illustrated camera guide](USER.md) · [Developer manual](DEVELOPER.md) · [Unpack and explore the files](UNPACK.md)
 
 **Original Fujifilm GFX100S · Fujifilm 2.13 · GFX PRO 0.26.03**
 
