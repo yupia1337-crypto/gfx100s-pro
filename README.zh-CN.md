@@ -1,6 +1,6 @@
 # GFX PRO · 富士 GFX100S
 
-[English](README.md) · **简体中文** · [实测记录](FIELD.md) · [参与协作](https://github.com/yupia1337-crypto/gfx100s-pro/issues) · [作者与来源](CREDITS.md)
+[English](README.md) · **简体中文** · [实测记录](FIELD.md) · [参与协作](https://github.com/yupia1337-crypto/gfx100s-pro/issues) · [作者与来源](CREDITS.md) · [逆向研究与功能映射](docs/RESEARCH.zh-CN.md)
 
 这是为**第一代富士 GFX100S、原厂固件 2.13** 开发的独立项目。机身端把胶片滚动预览、自定义色表、触摸操作、肩屏显示和实验性录像模式放进同一套菜单。电脑端用来对照取景画面、机身事件和实际保存的照片或视频。
 

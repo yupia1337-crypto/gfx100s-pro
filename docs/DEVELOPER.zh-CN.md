@@ -1,6 +1,6 @@
 # GFX PRO 开发手册
 
-[English](DEVELOPER.md) · [项目首页](../README.zh-CN.md) · [图文使用教程](USER.zh-CN.md) · [环境与构建](BUILD.zh-CN.md) · [现场记录](../FIELD.md)
+[English](DEVELOPER.md) · [项目首页](../README.zh-CN.md) · [图文使用教程](USER.zh-CN.md) · [环境与构建](BUILD.zh-CN.md) · [现场记录](../FIELD.md) · [逆向研究与功能映射](RESEARCH.zh-CN.md)
 
 **0.26.03 · 第一代 GFX100S · 原厂 2.13 · Windows x64**
 

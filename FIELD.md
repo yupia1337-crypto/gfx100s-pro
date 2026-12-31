@@ -1,6 +1,6 @@
 # Field notes · 实测记录
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Contribute / 贡献](CONTRIBUTING.md) · [Read the logs](docs/DEVELOPER.md#logs) · [日志解读](docs/DEVELOPER.zh-CN.md#logs)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Contribute / 贡献](CONTRIBUTING.md) · [Read the logs](docs/DEVELOPER.md#logs) · [日志解读](docs/DEVELOPER.zh-CN.md#logs) · [Research](docs/RESEARCH.md) · [逆向研究](docs/RESEARCH.zh-CN.md)
 
 **2026-12-30** · First-generation GFX100S · Fujifilm 2.13
 

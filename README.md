@@ -1,6 +1,6 @@
 # GFX PRO for Fujifilm GFX100S
 
-**English** · [简体中文](README.zh-CN.md) · [Field notes](FIELD.md) · [Help wanted](https://github.com/yupia1337-crypto/gfx100s-pro/issues) · [Credits](CREDITS.md)
+**English** · [简体中文](README.zh-CN.md) · [Field notes](FIELD.md) · [Help wanted](https://github.com/yupia1337-crypto/gfx100s-pro/issues) · [Credits](CREDITS.md) · [Reverse engineering and feature map](docs/RESEARCH.md)
 
 An independent camera project for the **original GFX100S running Fujifilm firmware 2.13**. It brings film previews, custom color tables, touch controls, top LCD graphics and experimental movie modes into one camera interface. The desktop tools help compare what the camera displayed, what its event log recorded and what it actually saved.
 

@@ -1,6 +1,6 @@
 # GFX PRO developer manual
 
-[简体中文](DEVELOPER.zh-CN.md) · [Home](../README.md) · [Illustrated camera guide](USER.md) · [Build setup](BUILD.md) · [Field notes](../FIELD.md)
+[简体中文](DEVELOPER.zh-CN.md) · [Home](../README.md) · [Illustrated camera guide](USER.md) · [Build setup](BUILD.md) · [Field notes](../FIELD.md) · [Reverse engineering and feature map](RESEARCH.md)
 
 **0.26.03 · Original GFX100S · Fujifilm 2.13 · Windows x64**
 
